@@ -1,5 +1,6 @@
 package com.reportstudio.repo;
 
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -16,6 +17,7 @@ import java.util.regex.Pattern;
 @org.springframework.context.annotation.DependsOn("dataSourceScriptDatabaseInitializer")
 public class SchemaMigrator {
     private final JdbcTemplate jdbc;
+    private boolean postgres;
 
     public SchemaMigrator(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
@@ -23,6 +25,13 @@ public class SchemaMigrator {
 
     @PostConstruct
     public void migrate() {
+        postgres = Boolean.TRUE.equals(jdbc.execute((ConnectionCallback<Boolean>) connection ->
+                connection.getMetaData().getDatabaseProductName().toLowerCase().contains("postgresql")));
+        if (postgres) {
+            ensureUpdatedAtTriggers();
+            linkDatasetsAlreadyUsed();
+            return;
+        }
         jdbc.execute("""
                 CREATE TABLE IF NOT EXISTS rs_category (
                   id BIGINT PRIMARY KEY AUTO_INCREMENT,
@@ -65,10 +74,51 @@ public class SchemaMigrator {
             collect(dotted, json, names);
             Number reportId = (Number) report.get("id");
             for (String name : names) {
-                jdbc.update("""
+                String sql = postgres
+                        ? """
+                        insert into rs_report_dataset(report_id, dataset_id)
+                        select ?, id from rs_dataset where name = ?
+                        on conflict (report_id, dataset_id) do nothing
+                        """
+                        : """
                         insert ignore into rs_report_dataset(report_id, dataset_id)
                         select ?, id from rs_dataset where name = ?
-                        """, reportId.longValue(), name);
+                        """;
+                jdbc.update(sql, reportId.longValue(), name);
+            }
+        }
+    }
+
+    private void ensureUpdatedAtTriggers() {
+        Number functions = jdbc.queryForObject("""
+                select count(*) from pg_proc p
+                join pg_namespace n on n.oid = p.pronamespace
+                where n.nspname = current_schema() and p.proname = 'rs_set_updated_at'
+                """, Number.class);
+        if (functions == null || functions.longValue() == 0) {
+            jdbc.execute("""
+                    create function rs_set_updated_at()
+                    returns trigger
+                    language plpgsql
+                    as $fn$
+                    begin
+                      new.updated_at = current_timestamp;
+                      return new;
+                    end;
+                    $fn$
+                    """);
+        }
+        for (String table : new String[]{"rs_report", "rs_dataset", "rs_datasource"}) {
+            String trigger = "trg_" + table + "_updated";
+            Number count = jdbc.queryForObject("""
+                    select count(*) from pg_trigger t
+                    join pg_class c on c.oid = t.tgrelid
+                    join pg_namespace n on n.oid = c.relnamespace
+                    where n.nspname = current_schema() and c.relname = ? and t.tgname = ? and not t.tgisinternal
+                    """, Number.class, table, trigger);
+            if (count == null || count.longValue() == 0) {
+                jdbc.execute("create trigger " + trigger + " before update on " + table
+                        + " for each row execute function rs_set_updated_at()");
             }
         }
     }

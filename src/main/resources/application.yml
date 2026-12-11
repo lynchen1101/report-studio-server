@@ -3,10 +3,10 @@ server:
 
 spring:
   datasource:
-    url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/report_studio?createDatabaseIfNotExist=true&characterEncoding=UTF-8&useSSL=false&allowPublicKeyRetrieval=true&connectionTimeZone=Asia/Shanghai&sessionVariables=time_zone='%2B08:00'
-    username: ${MYSQL_USER:root}
-    password: ${MYSQL_PASSWORD:123456}
-    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:postgresql://${PG_HOST:172.16.0.4}:${PG_PORT:5432}/${PG_DATABASE:themetis_app}?currentSchema=${PG_SCHEMA:themetis_report}
+    username: ${PG_USER:engine_app}
+    password: ${PG_PASSWORD:lianyu_123}
+    driver-class-name: org.postgresql.Driver
   sql:
     init:
       mode: always

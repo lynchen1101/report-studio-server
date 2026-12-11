@@ -13,7 +13,6 @@ import org.springframework.stereotype.Repository;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.format.DateTimeFormatter;
@@ -68,7 +67,7 @@ public class ReportRepository {
         jdbc.update(connection -> {
             PreparedStatement ps = connection.prepareStatement(
                     "insert into rs_report(name, description, template_json, category_id) values (?,?,?,?)",
-                    Statement.RETURN_GENERATED_KEYS);
+                    new String[]{"id"});
             ps.setString(1, name);
             ps.setString(2, description);
             ps.setString(3, json);
@@ -132,7 +131,7 @@ public class ReportRepository {
         GeneratedKeyHolder keys = new GeneratedKeyHolder();
         jdbc.update(connection -> {
             PreparedStatement ps = connection.prepareStatement(
-                    "insert into rs_category(name, parent_id) values (?,?)", Statement.RETURN_GENERATED_KEYS);
+                    "insert into rs_category(name, parent_id) values (?,?)", new String[]{"id"});
             ps.setString(1, name);
             if (parentId == null) {
                 ps.setNull(2, Types.BIGINT);

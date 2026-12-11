@@ -6,7 +6,6 @@ import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.stereotype.Repository;
 
 import java.sql.PreparedStatement;
-import java.sql.Statement;
 import java.util.List;
 import java.util.Optional;
 
@@ -45,7 +44,7 @@ public class DatasourceRepository {
         jdbc.update(connection -> {
             PreparedStatement ps = connection.prepareStatement(
                     "insert into rs_datasource(name, jdbc_url, username, password_enc, driver_class) values (?,?,?,?,?)",
-                    Statement.RETURN_GENERATED_KEYS);
+                    new String[]{"id"});
             ps.setString(1, name);
             ps.setString(2, jdbcUrl);
             ps.setString(3, username);

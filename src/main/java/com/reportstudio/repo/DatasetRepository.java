@@ -6,7 +6,6 @@ import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.stereotype.Repository;
 
 import java.sql.PreparedStatement;
-import java.sql.Statement;
 import java.sql.Types;
 import java.util.List;
 import java.util.Optional;
@@ -44,13 +43,17 @@ public class DatasetRepository {
     }
 
     public void link(long reportId, long datasetId) {
-        jdbc.update("insert ignore into rs_report_dataset(report_id, dataset_id) values (?, ?)", reportId, datasetId);
+        jdbc.update("""
+                insert into rs_report_dataset(report_id, dataset_id) values (?, ?)
+                on conflict (report_id, dataset_id) do nothing
+                """, reportId, datasetId);
     }
 
     public void copyLinks(long fromReportId, long toReportId) {
         jdbc.update("""
-                insert ignore into rs_report_dataset(report_id, dataset_id)
+                insert into rs_report_dataset(report_id, dataset_id)
                 select ?, dataset_id from rs_report_dataset where report_id = ?
+                on conflict (report_id, dataset_id) do nothing
                 """, toReportId, fromReportId);
     }
 
@@ -82,7 +85,7 @@ public class DatasetRepository {
         jdbc.update(connection -> {
             PreparedStatement ps = connection.prepareStatement(
                     "insert into rs_dataset(name, datasource_id, sql_text, kind) values (?,?,?,?)",
-                    Statement.RETURN_GENERATED_KEYS);
+                    new String[]{"id"});
             ps.setString(1, name);
             if (datasourceId == null) {
                 ps.setNull(2, Types.BIGINT);
