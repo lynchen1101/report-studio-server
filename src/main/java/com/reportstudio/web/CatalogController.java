@@ -119,8 +119,9 @@ public class CatalogController {
     }
 
     @PostMapping("/datasets/{id}/run")
-    public QueryResult runDataset(@PathVariable long id) {
-        return catalog.runDataset(id);
+    public QueryResult runDataset(@PathVariable long id,
+                                  @RequestBody(required = false) Map<String, String> params) {
+        return catalog.runDataset(id, params == null ? Map.of() : params);
     }
 
     public record DatasourceWriteRequest(String name, String jdbcUrl, String username, String password, String driverClass) {
