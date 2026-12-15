@@ -69,7 +69,7 @@ public class ReportController {
 
     @PostMapping
     public ReportDetail create(@RequestBody ReportWriteRequest request) {
-        return reports.create(request.name(), request.description(), request.categoryId());
+        return reports.create(request.name(), request.description(), request.categoryId(), request.kind(), request.entryPath());
     }
 
     @GetMapping("/{id}")
@@ -143,7 +143,7 @@ public class ReportController {
         return request.params();
     }
 
-    public record ReportWriteRequest(String name, String description, ReportTemplate template, Long categoryId) {
+    public record ReportWriteRequest(String name, String description, ReportTemplate template, Long categoryId, String kind, String entryPath) {
     }
 
     public record ParamRequest(Map<String, String> params) {

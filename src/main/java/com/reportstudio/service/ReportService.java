@@ -165,13 +165,14 @@ public class ReportService {
         reports.deleteCategory(id);
     }
 
-    public ReportDetail create(String name, String description, Long categoryId) {
+    public ReportDetail create(String name, String description, Long categoryId, String kind, String entryPath) {
         String reportName = name == null || name.isBlank() ? "未命名报表" : requireName(name, 128);
         if (categoryId != null && reports.listCategories().stream().noneMatch(category -> category.id() == categoryId)) {
             throw new IllegalArgumentException("文件夹不存在");
         }
+        String reportKind = "board".equals(kind) ? "board" : "sheet";
         ReportTemplate template = ReportTemplate.createDefault();
-        long id = reports.insert(reportName, clean(description), template, categoryId);
+        long id = reports.insert(reportName, clean(description), template, categoryId, reportKind, boardPath(reportKind, entryPath));
         return get(id);
     }
 
@@ -293,6 +294,17 @@ public class ReportService {
     private static String safeFile(String name) {
         String cleaned = name == null ? "" : name.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
         return cleaned.isEmpty() ? "report" : cleaned;
+    }
+
+    private static String boardPath(String kind, String entryPath) {
+        if (!"board".equals(kind) || entryPath == null || entryPath.isBlank()) {
+            return null;
+        }
+        String path = entryPath.trim();
+        if (path.length() > 256 || !path.startsWith("/") || path.contains("..") || path.contains("://")) {
+            throw new IllegalArgumentException("看板地址不合法");
+        }
+        return path;
     }
 
     private static String clean(String description) {

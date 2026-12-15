@@ -32,6 +32,7 @@ public class SchemaMigrator {
                 connection.getMetaData().getDatabaseProductName().toLowerCase().contains("postgresql")));
         if (postgres) {
             ensureUpdatedAtTriggers();
+            ensureReportPresentation();
             ensureMpsObjects();
             linkDatasetsAlreadyUsed();
             return;
@@ -61,6 +62,7 @@ public class SchemaMigrator {
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """);
         ensureMpsQuietly("数据集", this::ensureMpsDatasets);
+        ensureReportPresentation();
         linkDatasetsAlreadyUsed();
     }
 
@@ -620,6 +622,35 @@ public class SchemaMigrator {
         }
     }
 
+    private void ensureReportPresentation() {
+        if (postgres) {
+            addColumn("rs_report", "kind", "varchar(16) not null default 'sheet'");
+            addColumn("rs_report", "entry_path", "varchar(256)");
+        } else {
+            addColumn("rs_report", "kind", "VARCHAR(16) NOT NULL DEFAULT 'sheet'");
+            addColumn("rs_report", "entry_path", "VARCHAR(256) NULL");
+        }
+        String[][] boards = {
+                {"运营一致性报表", "/yunying-visual.html?id={id}"},
+                {"PR直接释放率", "/material-plan-ops/index.html?tab=pr.html"},
+                {"物料预测直接释放率", "/material-plan-ops/index.html?tab=forecast.html"},
+                {"叫料计划直接释放率", "/material-plan-ops/index.html?tab=call.html"},
+                {"急单数量", "/material-plan-ops/index.html?tab=urgent.html"},
+                {"物料计划波动率", "/material-plan-ops/index.html?tab=wave.html"},
+                {"物料需求满足率", "/material-plan-ops/index.html?tab=fulfill.html"},
+                {"物料承诺达成率", "/material-plan-ops/index.html?tab=commit.html"},
+                {"手工RP统计", "/material-plan-ops/index.html?tab=manual-rp.html"},
+                {"物料计划准确率", "/material-plan-ops/index.html?tab=mrp-accuracy.html"},
+        };
+        for (String[] board : boards) {
+            jdbc.update("""
+                    update rs_report
+                    set kind = 'board', entry_path = ?
+                    where name = ? and kind = 'sheet' and (entry_path is null or entry_path = '')
+                    """, board[1], board[0]);
+        }
+    }
+
     private void linkDatasetsAlreadyUsed() {
         Pattern named = Pattern.compile("\"(?:dataset|masterDataset|detailDataset)\"\\s*:\\s*\"([A-Za-z_][A-Za-z0-9_]*)\"");
         Pattern dotted = Pattern.compile("([A-Za-z_][A-Za-z0-9_]*)\\s*\\.\\s*[A-Za-z_][A-Za-z0-9_]*");
@@ -702,11 +733,12 @@ public class SchemaMigrator {
     }
 
     private void addColumn(String table, String column, String definition) {
-        Integer count = jdbc.queryForObject("""
+        String schemaPredicate = postgres ? "table_schema = current_schema()" : "table_schema = database()";
+        Number count = jdbc.queryForObject("""
                 select count(*) from information_schema.columns
-                where table_schema = database() and table_name = ? and column_name = ?
-                """, Integer.class, table, column);
-        if (count == null || count == 0) {
+                where %s and table_name = ? and column_name = ?
+                """.formatted(schemaPredicate), Number.class, table, column);
+        if (count == null || count.longValue() == 0) {
             jdbc.execute("alter table " + table + " add column " + column + " " + definition);
         }
     }

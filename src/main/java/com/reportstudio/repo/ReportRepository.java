@@ -32,7 +32,7 @@ public class ReportRepository {
 
     public List<ReportSummary> list() {
         return jdbc.query("""
-                select id, name, description, updated_at, category_id, deleted_at
+                select id, name, description, updated_at, category_id, deleted_at, kind, entry_path
                 from rs_report where deleted_at is null
                 order by updated_at desc, id desc
                 """, (rs, rowNum) -> summary(rs));
@@ -40,7 +40,7 @@ public class ReportRepository {
 
     public List<ReportSummary> listDeleted() {
         return jdbc.query("""
-                select id, name, description, updated_at, category_id, deleted_at
+                select id, name, description, updated_at, category_id, deleted_at, kind, entry_path
                 from rs_report where deleted_at is not null
                 order by deleted_at desc, id desc
                 """, (rs, rowNum) -> summary(rs));
@@ -48,7 +48,7 @@ public class ReportRepository {
 
     public Optional<ReportDetail> findById(long id) {
         List<ReportDetail> rows = jdbc.query("""
-                select id, name, description, template_json, updated_at, category_id, deleted_at
+                select id, name, description, template_json, updated_at, category_id, deleted_at, kind, entry_path
                 from rs_report where id = ?
                 """, (rs, rowNum) -> new ReportDetail(
                 rs.getLong("id"),
@@ -57,16 +57,18 @@ public class ReportRepository {
                 readTemplate(rs.getString("template_json")),
                 format(rs.getTimestamp("updated_at")),
                 categoryId(rs),
-                deletedAt(rs)), id);
+                deletedAt(rs),
+                kindOf(rs),
+                rs.getString("entry_path")), id);
         return rows.stream().findFirst();
     }
 
-    public long insert(String name, String description, ReportTemplate template, Long categoryId) {
+    public long insert(String name, String description, ReportTemplate template, Long categoryId, String kind, String entryPath) {
         GeneratedKeyHolder keys = new GeneratedKeyHolder();
         String json = writeTemplate(template);
         jdbc.update(connection -> {
             PreparedStatement ps = connection.prepareStatement(
-                    "insert into rs_report(name, description, template_json, category_id) values (?,?,?,?)",
+                    "insert into rs_report(name, description, template_json, category_id, kind, entry_path) values (?,?,?,?,?,?)",
                     new String[]{"id"});
             ps.setString(1, name);
             ps.setString(2, description);
@@ -75,6 +77,12 @@ public class ReportRepository {
                 ps.setNull(4, Types.BIGINT);
             } else {
                 ps.setLong(4, categoryId);
+            }
+            ps.setString(5, kind);
+            if (entryPath == null) {
+                ps.setNull(6, Types.VARCHAR);
+            } else {
+                ps.setString(6, entryPath);
             }
             return ps;
         }, keys);
@@ -161,7 +169,11 @@ public class ReportRepository {
 
     private static ReportSummary summary(ResultSet rs) throws SQLException {
         return new ReportSummary(rs.getLong("id"), rs.getString("name"), rs.getString("description"),
-                format(rs.getTimestamp("updated_at")), categoryId(rs), deletedAt(rs));
+                format(rs.getTimestamp("updated_at")), categoryId(rs), deletedAt(rs), kindOf(rs), rs.getString("entry_path"));
+    }
+
+    private static String kindOf(ResultSet rs) throws SQLException {
+        return "board".equals(rs.getString("kind")) ? "board" : "sheet";
     }
 
     private static Long categoryId(ResultSet rs) throws SQLException {
