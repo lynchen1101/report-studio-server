@@ -100,6 +100,11 @@ public class ReportController {
         return ResponseEntity.noContent().build();
     }
 
+    @GetMapping("/{id}/periods")
+    public List<String> periods(@PathVariable long id) {
+        return reports.periods(id);
+    }
+
     @PostMapping("/{id}/preview")
     public PreviewResult preview(@PathVariable long id, @RequestBody(required = false) ParamRequest request) {
         return reports.preview(id, paramsOf(request));

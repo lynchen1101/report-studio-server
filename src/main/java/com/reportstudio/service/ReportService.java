@@ -15,6 +15,7 @@ import com.reportstudio.model.ReportParam;
 import com.reportstudio.model.ReportPivot;
 import com.reportstudio.model.ReportSummary;
 import com.reportstudio.model.ReportTemplate;
+import com.reportstudio.query.QueryResult;
 import com.reportstudio.repo.DatasetRepository;
 import com.reportstudio.repo.ReportRepository;
 import com.reportstudio.template.CellFormula;
@@ -58,6 +59,36 @@ public class ReportService {
 
     public List<ReportSummary> list() {
         return reports.list();
+    }
+
+    public List<String> periods(long id) {
+        get(id);
+        Dataset dataset = datasets.listForReport(id).stream()
+                .filter(item -> item.sql() != null && item.sql().contains("planning_period_code"))
+                .findFirst()
+                .orElse(null);
+        if (dataset == null) {
+            return List.of();
+        }
+        QueryResult result = datasetRunner.query(dataset, """
+                select distinct planning_period_code as code
+                from themetis_data.project_planning_summary_data
+                where workbench_code = 'PROJECT_PLANNING'
+                  and planning_period_code is not null
+                order by planning_period_code desc
+                limit 100
+                """, Map.of());
+        List<String> codes = new ArrayList<>();
+        for (Map<String, Object> row : result.rows()) {
+            Object value = row.get("code");
+            if (value == null) {
+                value = row.get("planning_period_code");
+            }
+            if (value != null && !String.valueOf(value).isBlank()) {
+                codes.add(String.valueOf(value));
+            }
+        }
+        return codes;
     }
 
     public ReportDetail get(long id) {

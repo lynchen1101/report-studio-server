@@ -58,18 +58,18 @@ public class DatasetRunner {
             case "api" -> api(dataset.sql(), params);
             case "csv" -> CsvTable.parse(dataset.sql());
             case "bean" -> bean(dataset.sql(), params);
-            default -> sql(dataset, params);
+            default -> query(dataset, dataset.sql(), params);
         };
     }
 
-    private QueryResult sql(Dataset dataset, Map<String, String> params) {
+    public QueryResult query(Dataset dataset, String sql, Map<String, String> params) {
         if (dataset.datasourceId() <= 0) {
             throw new IllegalArgumentException("请选择数据源");
         }
         Datasource source = datasources.findById(dataset.datasourceId())
                 .orElseThrow(() -> new IllegalArgumentException("数据源不存在：" + dataset.datasourceName()));
         return queryService.query(source.jdbcUrl(), source.username(), cipher.decrypt(source.passwordEnc()),
-                source.driverClass(), dataset.sql(), params);
+                source.driverClass(), sql, params);
     }
 
     private QueryResult api(String rawUrl, Map<String, String> params) {
