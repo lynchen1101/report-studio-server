@@ -1,10 +1,13 @@
 package com.reportstudio.query;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.reportstudio.sql.NamedSql;
 import com.reportstudio.sql.SqlGuard;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import javax.sql.DataSource;
 import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -28,10 +31,17 @@ import java.util.Properties;
 @Service
 public class QueryService {
     private static final DateTimeFormatter DATE_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final String PG_OBJECT = "org.postgresql.util.PGobject";
     private final int maxRows;
+    private final ObjectMapper mapper;
+    private final DataSource dataSource;
 
-    public QueryService(@Value("${report-studio.max-rows:2000}") int maxRows) {
+    public QueryService(@Value("${report-studio.max-rows:2000}") int maxRows,
+                        ObjectMapper mapper,
+                        DataSource dataSource) {
         this.maxRows = maxRows;
+        this.mapper = mapper;
+        this.dataSource = dataSource;
     }
 
     public void testConnection(String jdbcUrl, String username, String password, String driverClass) {
@@ -66,8 +76,26 @@ public class QueryService {
         } catch (ClassNotFoundException ex) {
             throw new IllegalArgumentException("找不到驱动：" + driver);
         }
-        try (Connection connection = open(url, username, password);
-             PreparedStatement statement = connection.prepareStatement(prepared.sql())) {
+        try (Connection connection = open(url, username, password)) {
+            return execute(connection, prepared, params, false);
+        } catch (SQLException ex) {
+            throw new IllegalArgumentException("查询失败：" + ex.getMessage());
+        }
+    }
+
+    public QueryResult queryLocal(String sql, Map<String, String> params) {
+        String checked = SqlGuard.validate(sql);
+        NamedSql.Prepared prepared = NamedSql.prepare(checked);
+        try (Connection connection = dataSource.getConnection()) {
+            return execute(connection, prepared, params, true);
+        } catch (SQLException ex) {
+            throw new IllegalArgumentException("查询失败：" + ex.getMessage());
+        }
+    }
+
+    private QueryResult execute(Connection connection, NamedSql.Prepared prepared,
+                                Map<String, String> params, boolean parseJson) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(prepared.sql())) {
             statement.setMaxRows(maxRows + 1);
             statement.setQueryTimeout(30);
             bind(statement, prepared.names(), params);
@@ -83,14 +111,12 @@ public class QueryService {
                     }
                     Map<String, Object> row = new LinkedHashMap<>();
                     for (int i = 1; i <= columns.size(); i++) {
-                        row.put(columns.get(i - 1), readValue(rs, i));
+                        row.put(columns.get(i - 1), readValue(rs, i, parseJson));
                     }
                     rows.add(row);
                 }
                 return new QueryResult(columns, rows, truncated);
             }
-        } catch (SQLException ex) {
-            throw new IllegalArgumentException("查询失败：" + ex.getMessage());
         }
     }
 
@@ -173,10 +199,28 @@ public class QueryService {
         return columns;
     }
 
-    private static Object readValue(ResultSet rs, int index) throws SQLException {
+    private Object readValue(ResultSet rs, int index, boolean parseJson) throws SQLException {
         Object value = rs.getObject(index);
         if (value == null || value instanceof byte[]) {
             return null;
+        }
+        if (PG_OBJECT.equals(value.getClass().getName())) {
+            try {
+                String type = (String) value.getClass().getMethod("getType").invoke(value);
+                String raw = (String) value.getClass().getMethod("getValue").invoke(value);
+                if (raw == null) {
+                    return null;
+                }
+                if (parseJson && ("json".equalsIgnoreCase(type) || "jsonb".equalsIgnoreCase(type))) {
+                    return mapper.readTree(raw);
+                }
+                return raw;
+            } catch (Exception ex) {
+                return value.toString();
+            }
+        }
+        if (value instanceof JsonNode node) {
+            return node;
         }
         if (value instanceof Timestamp timestamp) {
             return timestamp.toLocalDateTime().format(DATE_TIME);

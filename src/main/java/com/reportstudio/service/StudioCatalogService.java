@@ -181,6 +181,10 @@ public class StudioCatalogService {
         datasets.delete(id);
     }
 
+    public QueryResult runDataset(long id) {
+        return runDataset(id, java.util.Map.of());
+    }
+
     public QueryResult runDataset(long id, java.util.Map<String, String> params) {
         return datasetsRunner.run(requiredDataset(id), params == null ? java.util.Map.of() : params);
     }

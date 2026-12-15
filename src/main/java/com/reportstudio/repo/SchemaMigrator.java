@@ -1,5 +1,7 @@
 package com.reportstudio.repo;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -16,6 +18,7 @@ import java.util.regex.Pattern;
 @Component
 @org.springframework.context.annotation.DependsOn("dataSourceScriptDatabaseInitializer")
 public class SchemaMigrator {
+    private static final Logger LOG = LoggerFactory.getLogger(SchemaMigrator.class);
     private final JdbcTemplate jdbc;
     private boolean postgres;
 
@@ -29,6 +32,7 @@ public class SchemaMigrator {
                 connection.getMetaData().getDatabaseProductName().toLowerCase().contains("postgresql")));
         if (postgres) {
             ensureUpdatedAtTriggers();
+            ensureMpsObjects();
             linkDatasetsAlreadyUsed();
             return;
         }
@@ -56,7 +60,564 @@ public class SchemaMigrator {
                   CONSTRAINT fk_report_dataset_dataset FOREIGN KEY (dataset_id) REFERENCES rs_dataset (id) ON DELETE CASCADE
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                 """);
+        ensureMpsQuietly("数据集", this::ensureMpsDatasets);
         linkDatasetsAlreadyUsed();
+    }
+
+    private void ensureMpsObjects() {
+        ensureMpsQuietly("视图", this::ensureMpsViews);
+        ensureMpsQuietly("函数", this::ensureMpsReasonEditFunction);
+        ensureMpsQuietly("数据集", this::ensureMpsDatasets);
+    }
+
+    private void ensureMpsQuietly(String name, Runnable action) {
+        try {
+            action.run();
+        } catch (Exception ex) {
+            LOG.warn("MPS {}初始化失败，已跳过，不影响主服务启动：{}", name, ex.getMessage());
+        }
+    }
+
+    private void ensureMpsViews() {
+        jdbc.execute("""
+                CREATE OR REPLACE VIEW mps_v_volatility_analysis AS
+                SELECT
+                  a.id,
+                  a.entity,
+                  to_char(a.period_date, 'YYYY-MM-DD') AS "periodDate",
+                  a.period_label AS "periodLabel",
+                  to_char(a.updated_at, 'YYYY-MM-DD HH24:MI:SS') AS "updatedAt",
+                  a.data_source AS "dataSource",
+                  CASE WHEN a.generated_at IS NULL THEN NULL
+                       ELSE to_char(a.generated_at, 'YYYY-MM-DD HH24:MI:SS') END AS "generatedAt",
+                  a.kpi,
+                  a.distribution_total AS "distributionTotal",
+                  a.distribution,
+                  a.product_lines AS "productLines",
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                      'productLine', g.product_line,
+                      'enteredProjects', g.entered_projects,
+                      'materialCount', g.material_count,
+                      'highVolCount', g.high_vol_count,
+                      'totalImpact', g.total_impact,
+                      'allListed', g.all_listed,
+                      'top5Impact', g.top5_impact,
+                      'projects', COALESCE((
+                        SELECT jsonb_agg(jsonb_build_object(
+                          'id', p.id,
+                          'code', p.project_code,
+                          'productLine', p.product_line,
+                          'planner', p.planner,
+                          'highVolMaterials', p.high_vol_materials,
+                          'materialCount', p.material_count,
+                          'weeks', jsonb_build_array(
+                            jsonb_build_object('current', p.w1_current, 'previous', p.w1_previous),
+                            jsonb_build_object('current', p.w2_current, 'previous', p.w2_previous),
+                            jsonb_build_object('current', p.w3_current, 'previous', p.w3_previous)
+                          ),
+                          'currentTotal', p.current_total,
+                          'previousTotal', p.previous_total,
+                          'weightedVolatility', p.weighted_volatility,
+                          'impact', p.impact,
+                          'calcVolRatio', p.calc_vol_ratio,
+                          'keyMaterial', p.key_material,
+                          'reason', COALESCE(pe.reason, p.reason),
+                          'reasonAuthor', COALESCE(pe.edited_by, p.reason_author),
+                          'reasonAt', to_char(COALESCE(pe.edited_at, p.reason_at), 'YYYY-MM-DD HH24:MI:SS')
+                        ) ORDER BY p.rank_no, p.id)
+                        FROM mps_volatility_top_project p
+                        LEFT JOIN mps_reason_edit pe
+                          ON pe.scope_type = 'project' AND pe.entity = a.entity
+                         AND pe.period_date = a.period_date AND pe.target_code = p.project_code
+                        WHERE p.snapshot_id = a.id AND p.product_line = g.product_line
+                      ), '[]'::jsonb)
+                    ) ORDER BY g.sort_no, g.id)
+                    FROM mps_volatility_top_group g
+                    WHERE g.snapshot_id = a.id
+                  ), '[]'::jsonb) AS "topGroups",
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                      'id', d.id,
+                      'code', d.code,
+                      'name', d.material_name,
+                      'version', d.version_label,
+                      'productLine', d.product_line,
+                      'projectCode', d.project_code,
+                      'planner', d.planner,
+                      'current', jsonb_build_array(d.w1_current, d.w2_current, d.w3_current, d.w4_current),
+                      'previous', jsonb_build_array(d.w1_previous, d.w2_previous, d.w3_previous, d.w4_previous),
+                      'totalCurrent', d.total_current,
+                      'totalPrevious', d.total_previous,
+                      'volatility', d.volatility,
+                      'impact', d.impact,
+                      'calcVolRatio', d.calc_vol_ratio,
+                      'calcGap', d.calc_gap,
+                      'reason', COALESCE(de.reason, d.reason),
+                      'reasonAuthor', COALESCE(de.edited_by, d.reason_author),
+                      'reasonAt', to_char(COALESCE(de.edited_at, d.reason_at), 'YYYY-MM-DD HH24:MI:SS'),
+                      'note', COALESCE(de.note, d.note),
+                      'highVol', d.high_vol
+                    ) ORDER BY d.id)
+                    FROM mps_volatility_detail d
+                    LEFT JOIN mps_reason_edit de
+                      ON de.scope_type = 'material' AND de.entity = a.entity
+                     AND de.period_date = a.period_date AND de.target_code = d.code
+                    WHERE d.snapshot_id = a.id
+                  ), '[]'::jsonb) AS "detailRows"
+                FROM mps_volatility_analysis a;
+
+                CREATE OR REPLACE VIEW mps_v_balance_analysis AS
+                SELECT
+                  a.id,
+                  a.entity,
+                  to_char(a.period_date, 'YYYY-MM-DD') AS "periodDate",
+                  a.period_label AS "periodLabel",
+                  to_char(a.updated_at, 'YYYY-MM-DD HH24:MI:SS') AS "updatedAt",
+                  a.kpi,
+                  a.weekly_distribution AS "weeklyDistribution",
+                  a.monthly_table AS "monthlyTable",
+                  a.monthly_total AS "monthlyTotal",
+                  a.rating_distribution AS "ratingDistribution",
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                      'project', p.project_code,
+                      'planner', p.planner,
+                      'codeCount', p.code_count,
+                      'total4w', p.total_4w,
+                      'weeks', jsonb_build_array(p.w1, p.w2, p.w3, p.w4),
+                      'peakShare', p.peak_share,
+                      'peakRatio', p.peak_ratio,
+                      'emptyWeeks', p.empty_weeks,
+                      'balanceRate', p.balance_rate,
+                      'grade', p.grade
+                    ) ORDER BY p.total_4w DESC, p.id)
+                    FROM mps_balance_project p
+                    WHERE p.snapshot_id = a.id
+                  ), '[]'::jsonb) AS "projectRows"
+                FROM mps_balance_analysis a;
+
+                CREATE OR REPLACE VIEW mps_v_multi_period_trend AS
+                SELECT
+                  t.id,
+                  t.entity,
+                  to_char(t.range_start_date, 'YYYY-MM-DD') AS "rangeStartDate",
+                  to_char(t.range_end_date, 'YYYY-MM-DD') AS "rangeEndDate",
+                  t.range_start_label AS "rangeStartLabel",
+                  t.range_end_label AS "rangeEndLabel",
+                  to_char(t.updated_at, 'YYYY-MM-DD HH24:MI:SS') AS "updatedAt",
+                  t.kpi,
+                  t.periods,
+                  t.period_labels AS "periodLabels",
+                  t.volatility_trend AS "volatilityTrend",
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                      'period', to_char(v.period_date, 'YYYY-MM-DD'),
+                      'materials', v.materials,
+                      'total3w', v.total_3w,
+                      'allVol', v.all_vol,
+                      'allDiff', v.all_diff,
+                      'cpVol', v.cp_vol,
+                      'cpDiff', v.cp_diff,
+                      'under10', v.under10_ratio,
+                      'ge90', v.ge90_count
+                    ) ORDER BY v.period_date, v.id)
+                    FROM mps_trend_period_metric v
+                    WHERE v.snapshot_id = t.id
+                  ), '[]'::jsonb) AS "volatilityDetail",
+                  t.distribution_periods AS "distributionPeriods",
+                  t.distribution_weeks AS "distributionWeeks",
+                  t.balance_trend AS "balanceTrend",
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                      'period', to_char(b.period_date, 'YYYY-MM-DD'),
+                      'range', b.week_range,
+                      'total4w', b.total_4w,
+                      'allBalance', b.all_balance,
+                      'cpBalance', b.cp_balance,
+                      'peakRatio', b.cp_peak_ratio,
+                      'cpWeighted', b.cp_weighted,
+                      'cpQualified', b.cp_qualified
+                    ) ORDER BY b.period_date, b.id)
+                    FROM mps_trend_balance_metric b
+                    WHERE b.snapshot_id = t.id
+                  ), '[]'::jsonb) AS "balanceDetail",
+                  t.product_line_series AS "productLineSeries",
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                      'period', to_char(f.period_date, 'YYYY-MM-DD'),
+                      'added', f.added,
+                      'count', f.row_count,
+                      'share', f.share,
+                      'topPlanner', f.top_planner,
+                      'maxSingle', f.max_single
+                    ) ORDER BY f.period_date, f.id)
+                    FROM mps_trend_first_month f
+                    WHERE f.snapshot_id = t.id
+                  ), '[]'::jsonb) AS "firstMonthRows",
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object('planner', pm.planner, 'values', pm.values) ORDER BY pm.min_id)
+                    FROM (
+                      SELECT m.planner, min(m.id) AS min_id,
+                        (SELECT jsonb_agg(COALESCE(to_jsonb(cell.added), 'null'::jsonb) ORDER BY ord)
+                           FROM jsonb_array_elements_text(t.periods) WITH ORDINALITY AS e(period, ord)
+                           LEFT JOIN mps_trend_planner_matrix cell
+                             ON cell.snapshot_id = t.id AND cell.planner = m.planner
+                            AND to_char(cell.period_date, 'YYYY-MM-DD') = e.period
+                        ) AS values
+                      FROM mps_trend_planner_matrix m
+                      WHERE m.snapshot_id = t.id
+                      GROUP BY m.planner
+                    ) pm
+                  ), '[]'::jsonb) AS "plannerMatrix",
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                      'project', pc.project_code,
+                      'values', pc.values,
+                      'total', pc.total_contribution
+                    ) ORDER BY pc.min_id)
+                    FROM (
+                      SELECT c.project_code, min(c.id) AS min_id, max(c.total_contribution) AS total_contribution,
+                        (SELECT jsonb_agg(COALESCE(to_jsonb(cell.contribution), 'null'::jsonb) ORDER BY ord)
+                           FROM jsonb_array_elements_text(t.periods) WITH ORDINALITY AS e(period, ord)
+                           LEFT JOIN mps_trend_project_contribution cell
+                             ON cell.snapshot_id = t.id AND cell.project_code = c.project_code
+                            AND to_char(cell.period_date, 'YYYY-MM-DD') = e.period
+                        ) AS values
+                      FROM mps_trend_project_contribution c
+                      WHERE c.snapshot_id = t.id
+                      GROUP BY c.project_code
+                    ) pc
+                  ), '[]'::jsonb) AS "projectContributions"
+                FROM mps_multi_period_trend t;
+
+                CREATE OR REPLACE VIEW mps_v_plan_adjust_ratio AS
+                SELECT
+                  a.id,
+                  a.entity,
+                  to_char(a.period_date, 'YYYY-MM-DD') AS "periodDate",
+                  a.period_label AS "periodLabel",
+                  to_char(a.updated_at, 'YYYY-MM-DD HH24:MI:SS') AS "updatedAt",
+                  a.kpi,
+                  a.trend,
+                  a.inconsistency,
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                      'name', l.product_line,
+                      'total', l.total_sku,
+                      'adjusted', l.adjusted_sku,
+                      'ratio', l.adjust_ratio
+                    ) ORDER BY l.sort_no, l.id)
+                    FROM mps_adjust_line_summary l
+                    WHERE l.snapshot_id = a.id
+                  ), '[]'::jsonb) AS "lineSummary",
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                      'project', p.project_code,
+                      'planner', p.planner_text,
+                      'total', p.total_sku,
+                      'adjusted', p.adjusted_sku,
+                      'ratio', p.adjust_ratio
+                    ) ORDER BY p.adjusted_sku DESC, p.id)
+                    FROM mps_adjust_project_summary p
+                    WHERE p.snapshot_id = a.id
+                  ), '[]'::jsonb) AS "projectSummary",
+                  a.cross_summary AS "crossSummary",
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                      'id', m.id,
+                      'code', m.material_code,
+                      'desc', m.material_desc,
+                      'project', m.project_code,
+                      'factories', m.factory_codes,
+                      'increase', m.increase_qty,
+                      'decrease', m.decrease_qty
+                    ) ORDER BY m.increase_qty DESC, m.id)
+                    FROM mps_cross_factory_material m
+                    WHERE m.snapshot_id = a.id
+                  ), '[]'::jsonb) AS "crossMaterials",
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                      'id', d.id,
+                      'code', d.material_code,
+                      'factoryCode', d.factory_code,
+                      'factoryName', d.factory_name,
+                      'desc', d.material_desc,
+                      'project', d.project_code,
+                      'previous', d.previous_qty,
+                      'current', d.current_qty,
+                      'change', d.change_qty,
+                      'direction', d.direction
+                    ) ORDER BY d.id)
+                    FROM mps_cross_factory_detail d
+                    WHERE d.snapshot_id = a.id
+                  ), '[]'::jsonb) AS "crossDetails",
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                      'id', s.id,
+                      'code', s.sku_code,
+                      'factory', s.factory_code,
+                      'factoryName', s.factory_name,
+                      'desc', s.material_desc,
+                      'project', s.project_code,
+                      'productLine', s.product_line,
+                      'planner', s.planner,
+                      'changedDays', s.changed_days,
+                      'suggested', s.suggested_qty,
+                      'adjusted', s.adjusted_qty,
+                      'diff', s.diff_qty,
+                      'involved', s.involved_qty
+                    ) ORDER BY s.involved_qty DESC, s.id)
+                    FROM mps_adjusted_sku s
+                    WHERE s.snapshot_id = a.id
+                  ), '[]'::jsonb) AS "skuRows"
+                FROM mps_plan_adjust_ratio a;
+
+                CREATE OR REPLACE VIEW mps_v_plan_effectiveness AS
+                SELECT
+                  t.id,
+                  t.entity,
+                  to_char(t.period_date, 'YYYY-MM-DD') AS "periodDate",
+                  t.period_label AS "periodLabel",
+                  to_char(t.updated_at, 'YYYY-MM-DD HH24:MI:SS') AS "updatedAt",
+                  t.meta,
+                  t.kpi,
+                  t.weekly_compare AS "weeklyCompare",
+                  t.effectiveness_distribution AS "effectivenessDistribution",
+                  t.deviation_types AS "deviationTypes",
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                      'code', p.project_code,
+                      'materialCount', p.material_count,
+                      'validity', p.validity,
+                      'qtyDiff', p.qty_diff_pct,
+                      'qtyDiffAmount', p.qty_diff_amount,
+                      'mainTotal', p.main_total,
+                      'procTotal', p.proc_total,
+                      'rhythmShift', p.rhythm_shift,
+                      'deviationType', p.deviation_type,
+                      'mainBars', jsonb_build_array(p.main_w1, p.main_w2, p.main_w3, p.main_w4),
+                      'procBars', jsonb_build_array(p.proc_w1, p.proc_w2, p.proc_w3, p.proc_w4)
+                    ) ORDER BY p.id)
+                    FROM mps_effectiveness_project p
+                    WHERE p.snapshot_id = t.id
+                  ), '[]'::jsonb) AS "projects",
+                  COALESCE((
+                    SELECT jsonb_object_agg(pm.project_code, pm.rows_json)
+                    FROM (
+                      SELECT m.project_code, jsonb_agg(jsonb_build_object(
+                        'id', m.id,
+                        'code', m.material_code,
+                        'desc', m.material_desc,
+                        'project', m.project_code,
+                        'planner', m.planner,
+                        'planQty', m.plan_qty,
+                        'grade', m.grade,
+                        'validity', m.validity,
+                        'main', jsonb_build_array(m.main_w1, m.main_w2, m.main_w3, m.main_w4),
+                        'proc', jsonb_build_array(m.proc_w1, m.proc_w2, m.proc_w3, m.proc_w4),
+                        'cumulative', jsonb_build_array(m.cum_w1, m.cum_w2, m.cum_w3, m.cum_w4),
+                        'qtyDiff', m.qty_diff_pct,
+                        'deviation', m.deviation_type,
+                        'deviationColor', m.deviation_color,
+                        'wip', m.wip_qty,
+                        'adjust', m.adjust_qty,
+                        'factory', m.factory,
+                        'hasVolume', m.has_volume
+                      ) ORDER BY m.id) AS rows_json
+                      FROM mps_effectiveness_material m
+                      WHERE m.snapshot_id = t.id
+                      GROUP BY m.project_code
+                    ) pm
+                  ), '{}'::jsonb) AS "projectMaterials",
+                  COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                      'id', m.id,
+                      'code', m.material_code,
+                      'desc', m.material_desc,
+                      'project', m.project_code,
+                      'planner', m.planner,
+                      'planQty', m.plan_qty,
+                      'grade', m.grade,
+                      'validity', m.validity,
+                      'main', jsonb_build_array(m.main_w1, m.main_w2, m.main_w3, m.main_w4),
+                      'proc', jsonb_build_array(m.proc_w1, m.proc_w2, m.proc_w3, m.proc_w4),
+                      'cumulative', jsonb_build_array(m.cum_w1, m.cum_w2, m.cum_w3, m.cum_w4),
+                      'qtyDiff', m.qty_diff_pct,
+                      'deviation', m.deviation_type,
+                      'deviationColor', m.deviation_color,
+                      'wip', m.wip_qty,
+                      'adjust', m.adjust_qty,
+                      'factory', m.factory,
+                      'hasVolume', m.has_volume
+                    ) ORDER BY m.id)
+                    FROM mps_effectiveness_material m
+                    WHERE m.snapshot_id = t.id
+                  ), '[]'::jsonb) AS "materialRows"
+                FROM mps_plan_effectiveness t;
+
+                CREATE OR REPLACE VIEW mps_v_period_options AS
+                SELECT DISTINCT scope, "periodDate", "periodLabel"
+                FROM (
+                  SELECT 'analysis'::text AS scope,
+                         to_char(period_date, 'YYYY-MM-DD') AS "periodDate",
+                         period_label AS "periodLabel"
+                  FROM mps_volatility_analysis
+                  UNION
+                  SELECT 'analysis'::text,
+                         to_char(period_date, 'YYYY-MM-DD'),
+                         period_label
+                  FROM mps_balance_analysis
+                  UNION
+                  SELECT 'analysis'::text,
+                         to_char(period_date, 'YYYY-MM-DD'),
+                         period_label
+                  FROM mps_plan_adjust_ratio
+                  UNION
+                  SELECT 'effectiveness'::text,
+                         to_char(period_date, 'YYYY-MM-DD'),
+                         period_label
+                  FROM mps_plan_effectiveness
+                  UNION
+                  SELECT 'trend'::text, p::text, p::text
+                  FROM mps_multi_period_trend t,
+                       jsonb_array_elements_text(t.periods) AS p
+                ) options;
+                """);
+    }
+
+    private void ensureMpsReasonEditFunction() {
+        jdbc.execute("""
+                CREATE OR REPLACE FUNCTION mps_reason_edit_dispatch(
+                  p_action text,
+                  p_scope_type text,
+                  p_entity text,
+                  p_period date,
+                  p_target_code text,
+                  p_reason text,
+                  p_note text,
+                  p_editor text
+                ) RETURNS jsonb
+                LANGUAGE plpgsql
+                AS $$
+                DECLARE
+                  v_action text := lower(coalesce(trim(p_action), ''));
+                  v_scope text := nullif(trim(p_scope_type), '');
+                  v_entity text := nullif(trim(p_entity), '');
+                  v_editor text;
+                  v_result jsonb;
+                BEGIN
+                  IF v_entity IS NULL OR v_entity NOT IN ('cp', 'all') THEN
+                    RAISE EXCEPTION '参数 entity 只能为 cp 或 all';
+                  END IF;
+                  IF p_period IS NULL THEN
+                    RAISE EXCEPTION '参数 period 不能为空';
+                  END IF;
+                  IF (v_action = 'save' OR v_action = 'delete') THEN
+                    IF v_scope IS NULL OR v_scope NOT IN ('material', 'project') THEN
+                      RAISE EXCEPTION '参数 scopeType 只能为 material 或 project';
+                    END IF;
+                  ELSIF v_scope IS NOT NULL AND v_scope NOT IN ('material', 'project') THEN
+                    RAISE EXCEPTION '参数 scopeType 只能为 material 或 project';
+                  END IF;
+
+                  IF v_action = 'save' THEN
+                    IF p_target_code IS NULL OR trim(p_target_code) = '' THEN
+                      RAISE EXCEPTION '参数 targetCode 不能为空';
+                    END IF;
+                    IF length(trim(p_target_code)) > 64 THEN
+                      RAISE EXCEPTION 'targetCode 不能超过 64 个字符';
+                    END IF;
+                    IF p_reason IS NOT NULL AND length(p_reason) > 255 THEN
+                      RAISE EXCEPTION '原因分析不能超过 255 个字符';
+                    END IF;
+                    v_editor := coalesce(nullif(trim(p_editor), ''), '未署名');
+                    IF length(v_editor) > 64 THEN
+                      RAISE EXCEPTION '编辑人不能超过 64 个字符';
+                    END IF;
+                    INSERT INTO mps_reason_edit(scope_type, entity, period_date, target_code, reason, note, edited_by, edited_at)
+                    VALUES (v_scope, v_entity, p_period, trim(p_target_code),
+                            nullif(trim(p_reason), ''), p_note, v_editor, current_timestamp)
+                    ON CONFLICT (scope_type, entity, period_date, target_code)
+                    DO UPDATE SET reason = EXCLUDED.reason,
+                                  note = EXCLUDED.note,
+                                  edited_by = EXCLUDED.edited_by,
+                                  edited_at = current_timestamp;
+                    RETURN jsonb_build_object('message', '已保存');
+                  ELSIF v_action = 'delete' THEN
+                    IF p_target_code IS NULL OR trim(p_target_code) = '' THEN
+                      RAISE EXCEPTION '参数 targetCode 不能为空';
+                    END IF;
+                    DELETE FROM mps_reason_edit
+                    WHERE scope_type = v_scope
+                      AND entity = v_entity
+                      AND period_date = p_period
+                      AND target_code = trim(p_target_code);
+                    IF NOT FOUND THEN
+                      RETURN jsonb_build_object('message', '未找到对应的人工编辑记录');
+                    END IF;
+                    RETURN jsonb_build_object('message', '已删除');
+                  ELSE
+                    SELECT coalesce(jsonb_agg(jsonb_build_object(
+                      'scopeType', r.scope_type,
+                      'entity', r.entity,
+                      'periodDate', to_char(r.period_date, 'YYYY-MM-DD'),
+                      'targetCode', r.target_code,
+                      'reason', r.reason,
+                      'note', r.note,
+                      'editedBy', r.edited_by,
+                      'editedAt', to_char(r.edited_at, 'YYYY-MM-DD HH24:MI:SS')
+                    ) ORDER BY r.edited_at DESC, r.target_code ASC), '[]'::jsonb)
+                    INTO v_result
+                    FROM mps_reason_edit r
+                    WHERE r.entity = v_entity
+                      AND r.period_date = p_period
+                      AND (v_scope IS NULL OR r.scope_type = v_scope);
+                    RETURN v_result;
+                  END IF;
+                END;
+                $$;
+                """);
+    }
+
+    private void ensureMpsDatasets() {
+        String[][] definitions = {
+                {"mps_volatility_analysis",
+                        "select * from mps_v_volatility_analysis where entity = :entity and \"periodDate\" = cast(:period as text)"},
+                {"mps_balance_analysis",
+                        "select * from mps_v_balance_analysis where entity = :entity and \"periodDate\" = cast(:period as text)"},
+                {"mps_multi_period_trend",
+                        "select * from mps_v_multi_period_trend where entity = :entity and \"rangeStartDate\" = cast(:start as text) and \"rangeEndDate\" = cast(:end as text)"},
+                {"mps_plan_adjust_ratio",
+                        "select * from mps_v_plan_adjust_ratio where entity = :entity and \"periodDate\" = cast(:period as text)"},
+                {"mps_plan_effectiveness",
+                        "select * from mps_v_plan_effectiveness where entity = :entity and \"periodDate\" = cast(:period as text)"},
+                {"mps_reason_edit",
+                        "select mps_reason_edit_dispatch(cast(:action as text), cast(:scopeType as text), cast(:entity as text), "
+                                + "cast(coalesce(:periodDate, :period) as date), cast(:targetCode as text), "
+                                + "cast(:reason as text), cast(:note as text), cast(:editedBy as text)) as result"},
+                {"mps_period_options",
+                        "select scope, \"periodDate\", \"periodLabel\" from mps_v_period_options"}
+        };
+        jdbc.update("""
+                delete from rs_dataset
+                where name in ('mpsVolatilityAnalysis', 'mpsBalanceAnalysis', 'mpsMultiPeriodTrend',
+                               'mpsPlanAdjustRatio', 'mpsPlanEffectiveness', 'mpsReasonEdit')
+                """);
+        for (String[] definition : definitions) {
+            String sql = postgres
+                    ? """
+                    insert into rs_dataset(name, datasource_id, sql_text, kind)
+                    values (?, null, ?, 'sql')
+                    on conflict (name) do update
+                       set datasource_id = null, sql_text = excluded.sql_text, kind = 'sql'
+                    """
+                    : """
+                    insert ignore into rs_dataset(name, datasource_id, sql_text, kind)
+                    values (?, null, ?, 'sql')
+                    """;
+            jdbc.update(sql, definition[0], definition[1]);
+        }
     }
 
     private void linkDatasetsAlreadyUsed() {
