@@ -583,23 +583,37 @@ public class SchemaMigrator {
     }
 
     private void ensureMpsDatasets() {
+        String schema = "";
+        Long huaweiId = null;
+        if (postgres) {
+            schema = jdbc.queryForObject("select current_schema()", String.class);
+            if (schema == null || schema.isBlank()) {
+                schema = "public";
+            }
+            List<Long> ids = jdbc.query(
+                    "select id from rs_datasource where name = ?",
+                    (rs, rowNum) -> rs.getLong(1),
+                    "华为云");
+            huaweiId = ids.isEmpty() ? null : ids.get(0);
+        }
+        String q = schema.isEmpty() ? "" : schema + ".";
         String[][] definitions = {
                 {"mps_volatility_analysis",
-                        "select * from mps_v_volatility_analysis where entity = :entity and \"periodDate\" = cast(:period as text)"},
+                        "select * from " + q + "mps_v_volatility_analysis where entity = :entity and \"periodDate\" = cast(:period as text)"},
                 {"mps_balance_analysis",
-                        "select * from mps_v_balance_analysis where entity = :entity and \"periodDate\" = cast(:period as text)"},
+                        "select * from " + q + "mps_v_balance_analysis where entity = :entity and \"periodDate\" = cast(:period as text)"},
                 {"mps_multi_period_trend",
-                        "select * from mps_v_multi_period_trend where entity = :entity and \"rangeStartDate\" = cast(:start as text) and \"rangeEndDate\" = cast(:end as text)"},
+                        "select * from " + q + "mps_v_multi_period_trend where entity = :entity and \"rangeStartDate\" = cast(:start as text) and \"rangeEndDate\" = cast(:end as text)"},
                 {"mps_plan_adjust_ratio",
-                        "select * from mps_v_plan_adjust_ratio where entity = :entity and \"periodDate\" = cast(:period as text)"},
+                        "select * from " + q + "mps_v_plan_adjust_ratio where entity = :entity and \"periodDate\" = cast(:period as text)"},
                 {"mps_plan_effectiveness",
-                        "select * from mps_v_plan_effectiveness where entity = :entity and \"periodDate\" = cast(:period as text)"},
+                        "select * from " + q + "mps_v_plan_effectiveness where entity = :entity and \"periodDate\" = cast(:period as text)"},
                 {"mps_reason_edit",
-                        "select mps_reason_edit_dispatch(cast(:action as text), cast(:scopeType as text), cast(:entity as text), "
+                        "select " + q + "mps_reason_edit_dispatch(cast(:action as text), cast(:scopeType as text), cast(:entity as text), "
                                 + "cast(coalesce(:periodDate, :period) as date), cast(:targetCode as text), "
                                 + "cast(:reason as text), cast(:note as text), cast(:editedBy as text)) as result"},
                 {"mps_period_options",
-                        "select scope, \"periodDate\", \"periodLabel\" from mps_v_period_options"}
+                        "select scope, \"periodDate\", \"periodLabel\" from " + q + "mps_v_period_options"}
         };
         jdbc.update("""
                 delete from rs_dataset
@@ -607,18 +621,25 @@ public class SchemaMigrator {
                                'mpsPlanAdjustRatio', 'mpsPlanEffectiveness', 'mpsReasonEdit')
                 """);
         for (String[] definition : definitions) {
-            String sql = postgres
-                    ? """
-                    insert into rs_dataset(name, datasource_id, sql_text, kind)
-                    values (?, null, ?, 'sql')
-                    on conflict (name) do update
-                       set datasource_id = null, sql_text = excluded.sql_text, kind = 'sql'
-                    """
-                    : """
-                    insert ignore into rs_dataset(name, datasource_id, sql_text, kind)
-                    values (?, null, ?, 'sql')
-                    """;
-            jdbc.update(sql, definition[0], definition[1]);
+            if (postgres) {
+                jdbc.update("""
+                        insert into rs_dataset(name, datasource_id, sql_text, kind)
+                        select ?, ?, ?, 'sql'
+                        where not exists (select 1 from rs_dataset where name = ?)
+                        """, definition[0], huaweiId, definition[1], definition[0]);
+                if (huaweiId != null) {
+                    jdbc.update("""
+                            update rs_dataset
+                               set datasource_id = ?, sql_text = ?
+                             where name = ? and datasource_id is null
+                            """, huaweiId, definition[1], definition[0]);
+                }
+            } else {
+                jdbc.update("""
+                        insert ignore into rs_dataset(name, datasource_id, sql_text, kind)
+                        values (?, null, ?, 'sql')
+                        """, definition[0], definition[1]);
+            }
         }
     }
 
