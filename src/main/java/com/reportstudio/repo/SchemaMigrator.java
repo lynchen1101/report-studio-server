@@ -649,6 +649,12 @@ public class SchemaMigrator {
                     where name = ? and kind = 'sheet' and (entry_path is null or entry_path = '')
                     """, board[1], board[0]);
         }
+        jdbc.update("""
+                update rs_report
+                set kind = 'board'
+                where kind = 'sheet'
+                  and category_id in (select id from rs_category where name = '主计划报表')
+                """);
     }
 
     private void linkDatasetsAlreadyUsed() {
