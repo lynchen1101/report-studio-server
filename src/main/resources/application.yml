@@ -16,3 +16,22 @@ spring:
 report-studio:
   crypto-key: ${REPORT_STUDIO_CRYPTO_KEY:report-studio-dev-key}
   max-rows: 2000
+  admin-user: ${REPORT_STUDIO_ADMIN_USER:}
+  admin-password: ${REPORT_STUDIO_ADMIN_PASSWORD:}
+
+sa-token:
+  token-name: report-studio-token
+  timeout: 86400
+  active-timeout: -1
+  is-concurrent: true
+  is-share: true
+  token-style: uuid
+  is-log: false
+  is-read-cookie: true
+  is-read-header: true
+  is-read-body: false
+  is-write-header: false
+  cookie:
+    path: /
+    http-only: true
+    same-site: Lax
