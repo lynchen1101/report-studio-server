@@ -18,6 +18,7 @@ report-studio:
   max-rows: 2000
   admin-user: ${REPORT_STUDIO_ADMIN_USER:}
   admin-password: ${REPORT_STUDIO_ADMIN_PASSWORD:}
+  auth-required: ${REPORT_STUDIO_AUTH_REQUIRED:false}
 
 sa-token:
   token-name: report-studio-token
