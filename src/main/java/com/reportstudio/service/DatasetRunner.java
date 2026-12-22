@@ -64,7 +64,7 @@ public class DatasetRunner {
 
     public QueryResult query(Dataset dataset, String sql, Map<String, String> params) {
         if (dataset.datasourceId() <= 0) {
-            throw new IllegalArgumentException("请选择数据源");
+            return queryService.queryLocal(dataset.sql(), params);
         }
         Datasource source = datasources.findById(dataset.datasourceId())
                 .orElseThrow(() -> new IllegalArgumentException("数据源不存在：" + dataset.datasourceName()));

@@ -79,7 +79,7 @@ public class ReportController {
 
     @PutMapping("/{id}")
     public ReportDetail update(@PathVariable long id, @RequestBody ReportWriteRequest request) {
-        return reports.update(id, request.name(), request.description(), request.template());
+        return reports.update(id, request.name(), request.description(), request.template(), request.kind(), request.entryPath());
     }
 
     @DeleteMapping("/{id}")

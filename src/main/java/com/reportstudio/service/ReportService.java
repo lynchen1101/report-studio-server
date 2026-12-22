@@ -176,13 +176,19 @@ public class ReportService {
         return get(id);
     }
 
-    public ReportDetail update(long id, String name, String description, ReportTemplate template) {
+    public ReportDetail update(long id, String name, String description, ReportTemplate template, String kind, String entryPath) {
         ReportDetail current = get(id);
         String reportName = name == null ? current.name() : requireName(name, 128);
         String reportDescription = description == null ? current.description() : clean(description);
         ReportTemplate next = template == null ? current.template() : template;
         TemplateValidator.validate(next);
-        reports.update(id, reportName, reportDescription, next);
+        boolean keepKind = kind == null || kind.isBlank();
+        String reportKind = keepKind ? ("board".equals(current.kind()) ? "board" : "sheet") : ("board".equals(kind) ? "board" : "sheet");
+        String path = null;
+        if ("board".equals(reportKind)) {
+            path = keepKind && entryPath == null ? current.entryPath() : boardPath(reportKind, entryPath == null ? current.entryPath() : entryPath);
+        }
+        reports.update(id, reportName, reportDescription, next, reportKind, path);
         return get(id);
     }
 

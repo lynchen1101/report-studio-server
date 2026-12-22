@@ -89,9 +89,20 @@ public class ReportRepository {
         return JdbcKeys.id(keys);
     }
 
-    public void update(long id, String name, String description, ReportTemplate template) {
-        jdbc.update("update rs_report set name = ?, description = ?, template_json = ? where id = ? and deleted_at is null",
-                name, description, writeTemplate(template), id);
+    public void update(long id, String name, String description, ReportTemplate template, String kind, String entryPath) {
+        jdbc.update("update rs_report set name = ?, description = ?, template_json = ?, kind = ?, entry_path = ? where id = ? and deleted_at is null",
+                ps -> {
+                    ps.setString(1, name);
+                    ps.setString(2, description);
+                    ps.setString(3, writeTemplate(template));
+                    ps.setString(4, kind);
+                    if (entryPath == null) {
+                        ps.setNull(5, Types.VARCHAR);
+                    } else {
+                        ps.setString(5, entryPath);
+                    }
+                    ps.setLong(6, id);
+                });
     }
 
     public void delete(long id) {

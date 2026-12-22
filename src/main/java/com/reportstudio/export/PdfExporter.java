@@ -255,7 +255,9 @@ public class PdfExporter {
                 "C:/Windows/Fonts/msyh.ttc,0",
                 "C:/Windows/Fonts/msyh.ttf",
                 "C:/Windows/Fonts/simhei.ttf",
-                "C:/Windows/Fonts/simsun.ttc,0"
+                "C:/Windows/Fonts/simsun.ttc,0",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc,0",
+                "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc,0"
         };
         for (String path : candidates) {
             String file = path.contains(",") ? path.substring(0, path.indexOf(',')) : path;

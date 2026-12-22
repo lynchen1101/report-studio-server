@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -120,8 +121,16 @@ public class CatalogController {
 
     @PostMapping("/datasets/{id}/run")
     public QueryResult runDataset(@PathVariable long id,
-                                  @RequestBody(required = false) Map<String, String> params) {
-        return catalog.runDataset(id, params == null ? Map.of() : params);
+                                  @RequestParam Map<String, String> queryParams,
+                                  @RequestBody(required = false) Map<String, Object> body) {
+        Map<String, String> params = new LinkedHashMap<>();
+        if (body != null) {
+            body.forEach((key, value) -> params.put(key, value == null ? null : String.valueOf(value)));
+        }
+        if (queryParams != null) {
+            params.putAll(queryParams);
+        }
+        return catalog.runDataset(id, params);
     }
 
     public record DatasourceWriteRequest(String name, String jdbcUrl, String username, String password, String driverClass) {
