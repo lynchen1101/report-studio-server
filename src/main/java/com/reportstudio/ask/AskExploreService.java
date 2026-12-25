@@ -1,0 +1,682 @@
+package com.reportstudio.ask;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.reportstudio.crypto.PasswordCipher;
+import com.reportstudio.model.Datasource;
+import com.reportstudio.query.QueryResult;
+import com.reportstudio.query.QueryService;
+import com.reportstudio.query.SchemaCatalogService;
+import com.reportstudio.repo.DatasourceRepository;
+import com.reportstudio.sql.SqlGuard;
+import net.sf.jsqlparser.parser.CCJSqlParserUtil;
+import net.sf.jsqlparser.statement.Statement;
+import net.sf.jsqlparser.util.TablesNamesFinder;
+import org.springframework.context.annotation.Lazy;
+import org.springframework.stereotype.Service;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+@Service
+public class AskExploreService {
+    private final SemanticAdminService semantic;
+    private final SchemaCatalogService schemas;
+    private final QueryService queryService;
+    private final DatasourceRepository datasources;
+    private final PasswordCipher cipher;
+    private final LlmClient llm;
+    private final ObjectMapper mapper;
+    private volatile String searchCacheKey = "";
+    private volatile long searchCacheAt;
+    private volatile Map<String, Object> searchCache;
+
+    public AskExploreService(@Lazy SemanticAdminService semantic,
+                             SchemaCatalogService schemas,
+                             QueryService queryService,
+                             DatasourceRepository datasources,
+                             PasswordCipher cipher,
+                             LlmClient llm,
+                             ObjectMapper mapper) {
+        this.semantic = semantic;
+        this.schemas = schemas;
+        this.queryService = queryService;
+        this.datasources = datasources;
+        this.cipher = cipher;
+        this.llm = llm;
+        this.mapper = mapper;
+    }
+
+    public Map<String, Object> catalog() {
+        PublishedMeta meta = published();
+        Map<String, Object> catalog = schemas.catalog(meta.datasourceId);
+        catalog.put("semanticVersion", meta.version);
+        catalog.put("tenantId", meta.tenantId);
+        catalog.put("blockedTables", meta.blocked);
+        return catalog;
+    }
+
+    public Map<String, Object> search(String query) {
+        String keyword = query == null ? "" : query.trim();
+        PublishedMeta meta = published();
+        String cacheKey = keyword + "|" + meta.datasourceId + "|" + meta.tenantId;
+        long now = System.currentTimeMillis();
+        if (cacheKey.equals(searchCacheKey) && searchCache != null && now - searchCacheAt < 180_000) {
+            return searchCache;
+        }
+        List<String> keys = keyword.isBlank() ? List.of() : keywordsOf(keyword);
+        Map<String, Map<String, Object>> merged = new LinkedHashMap<>();
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> schemaRows = (List<Map<String, Object>>) schemas.catalog(meta.datasourceId).get("schemas");
+        if (keys.isEmpty()) {
+            collectTableHits(meta, schemaRows, "", merged, 20);
+        } else {
+            for (String key : keys) {
+                collectTableHits(meta, schemaRows, key, merged, scoreTableName(key));
+                collectColumnHits(meta, key, merged);
+            }
+            applyGlossaryBoost(meta, keyword, keys, merged);
+        }
+        List<Map<String, Object>> hits = new ArrayList<>(merged.values());
+        hits.sort((a, b) -> {
+            int score = Integer.compare(scoreOf(b), scoreOf(a));
+            if (score != 0) {
+                return score;
+            }
+            int length = Integer.compare(String.valueOf(a.get("name")).length(), String.valueOf(b.get("name")).length());
+            if (length != 0) {
+                return length;
+            }
+            return String.valueOf(a.get("schema")).compareTo(String.valueOf(b.get("schema")));
+        });
+        if (hits.size() > 40) {
+            hits = new ArrayList<>(hits.subList(0, 40));
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("semanticVersion", meta.version);
+        out.put("datasourceId", meta.datasourceId);
+        out.put("tenantId", meta.tenantId);
+        out.put("query", keyword);
+        out.put("keywords", keys);
+        out.put("tables", hits);
+        searchCacheKey = cacheKey;
+        searchCacheAt = System.currentTimeMillis();
+        searchCache = out;
+        return out;
+    }
+
+    public Map<String, Object> tables(String schema, String query) {
+        PublishedMeta meta = published();
+        Map<String, Object> result = schemas.tables(meta.datasourceId, schema, query);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> tables = (List<Map<String, Object>>) result.get("tables");
+        result.put("tables", tables.stream().filter(item -> !meta.blocked(schema, String.valueOf(item.get("name")))).toList());
+        result.put("semanticVersion", meta.version);
+        result.put("tenantId", meta.tenantId);
+        return result;
+    }
+
+    public Map<String, Object> table(String schema, String table) {
+        PublishedMeta meta = published();
+        if (meta.blocked(schema, table)) {
+            throw new IllegalArgumentException("这张表已屏蔽，不能用于问数：" + schema + "." + table);
+        }
+        Map<String, Object> detail = schemas.table(meta.datasourceId, schema, table);
+        detail.put("semanticVersion", meta.version);
+        detail.put("tenantId", meta.tenantId);
+        return detail;
+    }
+
+    public Map<String, Object> query(String sql, Map<String, String> params) {
+        PublishedMeta meta = published();
+        String checked = SqlGuard.validate(sql);
+        rejectBlockedTables(checked, meta);
+        Datasource source = datasources.findById(meta.datasourceId)
+                .orElseThrow(() -> new IllegalArgumentException("数据源不存在"));
+        QueryResult result = queryService.query(
+                source.jdbcUrl(),
+                source.username(),
+                cipher.decrypt(source.passwordEnc()),
+                source.driverClass(),
+                checked,
+                params == null ? Map.of() : params,
+                200
+        );
+        List<String> columns = result.columns().stream().filter(column -> !meta.pii(column)).toList();
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (Map<String, Object> row : result.rows()) {
+            Map<String, Object> cleaned = new LinkedHashMap<>();
+            for (String column : columns) {
+                cleaned.put(column, row.get(column));
+            }
+            rows.add(cleaned);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("queryId", UUID.randomUUID().toString().replace("-", "").substring(0, 12));
+        out.put("sql", checked);
+        out.put("columns", columns);
+        out.put("rows", rows);
+        out.put("rowCount", rows.size());
+        out.put("truncated", result.truncated());
+        out.put("tenantId", meta.tenantId);
+        out.put("datasourceId", meta.datasourceId);
+        out.put("semanticVersion", meta.version);
+        out.put("certified", false);
+        return out;
+    }
+
+    public Map<String, Object> preview(String sql) {
+        PublishedMeta meta = published();
+        String checked = SqlGuard.validate(sql);
+        rejectBlockedTables(checked, meta);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("queryId", "");
+        out.put("sql", checked);
+        out.put("columns", List.of());
+        out.put("rows", List.of());
+        out.put("rowCount", 0);
+        out.put("truncated", false);
+        out.put("tenantId", meta.tenantId);
+        out.put("datasourceId", meta.datasourceId);
+        out.put("semanticVersion", meta.version);
+        out.put("certified", false);
+        out.put("matched", true);
+        out.put("needsSqlConfirm", true);
+        out.put("conclusion", "已生成探索性只读 SQL，确认后才会执行查询。");
+        out.put("caveats", List.of("这是探索性查询，结果未纳入已发布指标口径。确认前不会执行。"));
+        return out;
+    }
+
+    public Map<String, Object> answer(String question, String semanticVersion) {
+        return answer(question, semanticVersion, null, null);
+    }
+
+    public Map<String, Object> answer(String question, String semanticVersion, String schema, String tableName) {
+        if (!llm.enabled()) {
+            return null;
+        }
+        List<Map<String, Object>> described = new ArrayList<>();
+        if (schema != null && !schema.isBlank() && tableName != null && !tableName.isBlank()) {
+            described.add(table(schema, tableName));
+        } else {
+            Map<String, Object> found = search(question);
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> hits = (List<Map<String, Object>>) found.get("tables");
+            if (hits.isEmpty()) {
+                found = search("");
+                hits = (List<Map<String, Object>>) found.get("tables");
+            }
+            for (Map<String, Object> hit : hits.stream().limit(6).toList()) {
+                described.add(table(String.valueOf(hit.get("schema")), String.valueOf(hit.get("name"))));
+            }
+        }
+        String generated = llm.complete(
+                """
+                你是 Report Studio 问数助手。根据给定元数据生成一条只读 PostgreSQL SELECT。
+                只输出 JSON：{"sql":"...","reason":"..."}。
+                必须使用 schema.table，默认加上 tenant_id = %s（如果该表有 tenant_id）。
+                不要查询已屏蔽表，不要写操作，不要 SELECT * 扫大表，明细必须 LIMIT 50。
+                优先聚合统计，必须带过滤条件，避免无过滤全表扫描。统计对象、分子分母或时间范围不明确时不要猜测口径，直接返回 {"sql":"","reason":"need_clarify"}。
+                """.formatted(published().tenantId),
+                "问题：" + question + "\n候选表结构：\n" + safeJson(described)
+        );
+        String sql = extractSql(generated);
+        if (sql == null) {
+            return null;
+        }
+        try {
+            Map<String, Object> pending = preview(sql);
+            pending.put("question", question);
+            pending.put("askedAt", Instant.now().toString());
+            pending.put("llmEnabled", true);
+            pending.put("semanticVersion", semanticVersion == null ? pending.get("semanticVersion") : semanticVersion);
+            pending.put("formula", "语义层未覆盖，按数据源元数据生成只读 SQL");
+            pending.put("conclusion", "已按数据源元数据生成只读 SQL。请确认后再执行查询。");
+            return pending;
+        } catch (RuntimeException ex) {
+            return null;
+        }
+    }
+
+    public Map<String, Object> confirm(String question, String sql, String semanticVersion) {
+        Map<String, Object> result = query(sql, Map.of());
+        String conclusion = llm.enabled() ? llm.complete(
+                "你是 Report Studio 问数助手。这是语义层未覆盖的探索性查询。只能根据 SQL 结果作答，不要编造数字。先给结论，再说明这不是已认证指标口径。",
+                "问题：" + question + "\nSQL：" + sql + "\n结果：" + safeJson(result.get("rows"))
+        ) : null;
+        Map<String, Object> answer = new LinkedHashMap<>();
+        answer.put("queryId", result.get("queryId"));
+        answer.put("question", question);
+        answer.put("askedAt", Instant.now().toString());
+        answer.put("matched", true);
+        answer.put("certified", false);
+        answer.put("llmEnabled", llm.enabled());
+        answer.put("semanticVersion", semanticVersion == null ? result.get("semanticVersion") : semanticVersion);
+        answer.put("tenantId", result.get("tenantId"));
+        answer.put("datasourceId", result.get("datasourceId"));
+        answer.put("formula", "语义层未覆盖，按数据源元数据生成只读 SQL");
+        answer.put("sql", result.get("sql"));
+        answer.put("columns", result.get("columns"));
+        answer.put("rows", result.get("rows"));
+        answer.put("rowCount", result.get("rowCount"));
+        answer.put("truncated", result.get("truncated"));
+        answer.put("needsSqlConfirm", false);
+        answer.put("caveats", List.of("这是探索性查询，结果未纳入已发布指标口径。"));
+        answer.put("conclusion", conclusion == null || conclusion.isBlank()
+                ? "已按数据源元数据查出 " + result.get("rowCount") + " 行。详见下表。"
+                : conclusion.trim());
+        return answer;
+    }
+
+    public Map<String, Object> guide(String question, String semanticVersion) {
+        return guide(question, semanticVersion, null, null);
+    }
+
+    public Map<String, Object> guide(String question, String semanticVersion, String schema, String tableName) {
+        String asked = question == null ? "" : question.trim();
+        Map<String, Object> found = search(asked);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> tables = (List<Map<String, Object>>) found.getOrDefault("tables", List.of());
+        @SuppressWarnings("unchecked")
+        List<String> keywords = (List<String>) found.getOrDefault("keywords", List.of());
+        List<Map<String, Object>> options = new ArrayList<>();
+        StringBuilder text = new StringBuilder();
+        text.append("已发布指标里没有可以直接套用的口径，我已经按");
+        if (keywords.isEmpty()) {
+            text.append("问题原文");
+        } else {
+            text.append("“").append(String.join("、", keywords.stream().limit(6).toList())).append("”");
+        }
+        text.append("检索了数据源元数据。\n\n");
+        if (tables.isEmpty()) {
+            text.append("当前没有检索到接近的表。\n\n");
+        } else {
+            text.append("比较接近的对象有：\n");
+            for (Map<String, Object> table : tables.stream().limit(4).toList()) {
+                String hitSchema = String.valueOf(table.get("schema"));
+                String hitName = String.valueOf(table.get("name"));
+                String comment = table.get("comment") == null ? "" : String.valueOf(table.get("comment")).trim();
+                text.append("- `").append(hitSchema).append('.').append(hitName).append('`');
+                if (!comment.isBlank()) {
+                    text.append("：").append(comment.length() > 80 ? comment.substring(0, 80) + "…" : comment);
+                }
+                text.append('\n');
+                if (options.size() < 4 && scoreOf(table) >= 30) {
+                    Map<String, Object> option = new LinkedHashMap<>();
+                    option.put("type", "table");
+                    option.put("id", hitSchema + "." + hitName);
+                    option.put("schema", hitSchema);
+                    option.put("name", hitName);
+                    option.put("title", hitSchema + "." + hitName);
+                    option.put("subtitle", comment.isBlank() ? "按这张表继续查" : comment);
+                    options.add(option);
+                }
+            }
+            text.append('\n');
+        }
+        boolean selected = schema != null && !schema.isBlank() && tableName != null && !tableName.isBlank();
+        boolean chart = asked.contains("图");
+        if (selected) {
+            options.clear();
+            text.append("已选定统计对象 `").append(schema).append('.').append(tableName).append("`。\n\n");
+            text.append(chart ? "要做成图表，还需要确认这几件事：\n" : "还需要确认这几件事，我再继续查：\n");
+            text.append("1. 分子和分母怎么定义，例如欠料任务令数 / 任务令总数，或欠料数量 / 需求数量。\n");
+            text.append("2. 时间范围是本期、某一天，还是按日、按周看趋势。\n");
+            text.append("3. 图表或结果按什么拆开，例如组织、物料、任务令，或只看一个汇总数。\n");
+            text.append("直接回复这三项即可。\n");
+        } else {
+            text.append(chart ? "要做成图表，请先确认这几件事：\n" : "请先确认这几件事，我再继续查：\n");
+            text.append("1. 统计对象是上面哪一张表，或补充业务对象名称。\n");
+            text.append("2. 分子和分母怎么定义，例如欠料任务令数 / 任务令总数，或欠料数量 / 需求数量。\n");
+            text.append("3. 时间范围是本期、某一天，还是按日、按周看趋势。\n");
+            text.append("4. 图表或结果按什么拆开，例如组织、物料、任务令，或只看一个汇总数。\n");
+        }
+        Map<String, Object> answer = new LinkedHashMap<>();
+        answer.put("queryId", "");
+        answer.put("question", asked);
+        answer.put("askedAt", Instant.now().toString());
+        answer.put("matched", false);
+        answer.put("certified", false);
+        answer.put("needsClarification", !options.isEmpty());
+        answer.put("semanticVersion", semanticVersion == null || semanticVersion.isBlank()
+                ? found.get("semanticVersion") : semanticVersion);
+        answer.put("tenantId", found.get("tenantId"));
+        answer.put("conclusion", text.toString().trim());
+        answer.put("clarifications", options);
+        answer.put("keywords", keywords);
+        return answer;
+    }
+
+    private void rejectBlockedTables(String sql, PublishedMeta meta) {
+        try {
+            Statement statement = CCJSqlParserUtil.parse(sql);
+            List<String> tables = new TablesNamesFinder().getTableList(statement);
+            for (String table : tables) {
+                String raw = table.replace("\"", "");
+                String schema = "";
+                String name = raw;
+                int dot = raw.lastIndexOf('.');
+                if (dot > 0) {
+                    schema = raw.substring(0, dot);
+                    name = raw.substring(dot + 1);
+                }
+                if (meta.blocked(schema, name) || meta.blocked("", name)) {
+                    throw new IllegalArgumentException("SQL 使用了已屏蔽的表：" + raw);
+                }
+            }
+        } catch (IllegalArgumentException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IllegalArgumentException("SQL 无法解析：" + ex.getMessage());
+        }
+    }
+
+    private PublishedMeta published() {
+        Map<String, Object> catalog = semantic.publishedCatalog(null);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> metadata = (Map<String, Object>) catalog.getOrDefault("metadata", Map.of());
+        long datasourceId = AskQueryContext.datasource(number(catalog.get("defaultDatasourceId"), number(metadata.get("defaultDatasourceId"), 2)));
+        String tenantId = AskQueryContext.tenant(String.valueOf(catalog.getOrDefault("defaultTenant", metadata.getOrDefault("defaultTenant", "100008"))));
+        String version = String.valueOf(catalog.getOrDefault("semanticVersion", ""));
+        Set<String> blocked = new LinkedHashSet<>();
+        Object blockedRaw = metadata.get("blockedTables");
+        if (blockedRaw instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> map) {
+                    String schema = String.valueOf(map.get("schema") == null ? "" : map.get("schema"));
+                    String name = String.valueOf(map.get("name") == null ? "" : map.get("name"));
+                    if (!name.isBlank()) {
+                        blocked.add((schema + "." + name).toLowerCase(Locale.ROOT));
+                        blocked.add(name.toLowerCase(Locale.ROOT));
+                    }
+                }
+            }
+        }
+        Set<String> pii = new LinkedHashSet<>();
+        Object piiRaw = metadata.get("piiColumns");
+        if (piiRaw instanceof List<?> list) {
+            for (Object item : list) {
+                if (item != null && !String.valueOf(item).isBlank()) {
+                    pii.add(String.valueOf(item).toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        return new PublishedMeta(version, datasourceId, tenantId, blocked, pii);
+    }
+
+    private String extractSql(String content) {
+        if (content == null || content.isBlank()) {
+            return null;
+        }
+        try {
+            int start = content.indexOf('{');
+            int end = content.lastIndexOf('}');
+            if (start >= 0 && end > start) {
+                JsonNode node = mapper.readTree(content.substring(start, end + 1));
+                String sql = node.path("sql").asText("");
+                return sql.isBlank() ? null : sql;
+            }
+        } catch (Exception ignored) {
+            // 模型偶尔直接返回 SQL。
+        }
+        String trimmed = content.trim();
+        return trimmed.toLowerCase(Locale.ROOT).startsWith("select") || trimmed.toLowerCase(Locale.ROOT).startsWith("with")
+                ? trimmed
+                : null;
+    }
+
+    static List<String> keywordsOf(String question) {
+        if (question == null || question.isBlank()) {
+            return List.of();
+        }
+        String text = question.replaceAll("[？?。，,！!；;：:]", " ").trim();
+        LinkedHashSet<String> keys = new LinkedHashSet<>();
+        java.util.regex.Matcher latin = java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_$.]{1,}").matcher(text);
+        while (latin.find()) {
+            String token = latin.group();
+            int dot = token.lastIndexOf('.');
+            String name = dot >= 0 ? token.substring(dot + 1) : token;
+            if (name.length() >= 2 && !GENERIC_WORDS.contains(name.toLowerCase(Locale.ROOT))) {
+                keys.add(name);
+            }
+        }
+        String chinese = text.replaceAll("[A-Za-z0-9_$.]+", " ");
+        boolean fragmentHit = false;
+        for (String fragment : DOMAIN_FRAGMENTS) {
+            if (text.contains(fragment)) {
+                keys.add(fragment);
+                fragmentHit = true;
+            }
+        }
+        for (String stop : STOP_WORDS) {
+            chinese = chinese.replace(stop, " ");
+        }
+        if (!fragmentHit) {
+            for (String part : chinese.split("\\s+")) {
+                String token = part.trim();
+                if (token.length() >= 2 && token.length() <= 12 && !GENERIC_WORDS.contains(token)) {
+                    keys.add(token);
+                }
+            }
+        }
+        if (keys.isEmpty()) {
+            String fallback = text.length() > 20 ? text.substring(0, 20) : text;
+            if (!fallback.isBlank()) {
+                keys.add(fallback);
+            }
+        }
+        List<String> limited = new ArrayList<>(keys);
+        return limited.size() > 4 ? new ArrayList<>(limited.subList(0, 4)) : limited;
+    }
+
+    private void collectTableHits(PublishedMeta meta,
+                                  List<Map<String, Object>> schemaRows,
+                                  String keyword,
+                                  Map<String, Map<String, Object>> merged,
+                                  int baseScore) {
+        for (Map<String, Object> schema : schemaRows) {
+            String schemaName = String.valueOf(schema.get("name"));
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> tables = (List<Map<String, Object>>) schemas.tables(meta.datasourceId, schemaName, keyword).get("tables");
+            for (Map<String, Object> table : tables) {
+                String name = String.valueOf(table.get("name"));
+                if (meta.blocked(schemaName, name)) {
+                    continue;
+                }
+                if (keyword.isBlank() && (table.get("comment") == null || String.valueOf(table.get("comment")).isBlank())) {
+                    continue;
+                }
+                Map<String, Object> hit = tableHit(merged, schemaName, name, table.get("type"), table.get("comment"));
+                int score = keyword.isBlank() ? 10 : tableScore(name, table.get("comment"), keyword, baseScore);
+                bump(hit, score, keyword.isBlank() ? "目录" : "表名或表注释");
+            }
+        }
+    }
+
+    private void collectColumnHits(PublishedMeta meta, String keyword, Map<String, Map<String, Object>> merged) {
+        for (Map<String, Object> column : schemas.searchColumns(meta.datasourceId, keyword)) {
+            String schemaName = String.valueOf(column.get("schema"));
+            String tableName = String.valueOf(column.get("table"));
+            if (meta.blocked(schemaName, tableName)) {
+                continue;
+            }
+            Map<String, Object> hit = tableHit(merged, schemaName, tableName, column.get("type"), column.get("tableComment"));
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> matched = (List<Map<String, Object>>) hit.get("matchedColumns");
+            Map<String, Object> field = new LinkedHashMap<>();
+            field.put("name", column.get("column"));
+            field.put("comment", column.get("comment"));
+            boolean exists = matched.stream().anyMatch(item -> String.valueOf(item.get("name")).equalsIgnoreCase(String.valueOf(column.get("column"))));
+            if (!exists && matched.size() < 8) {
+                matched.add(field);
+            }
+            String columnName = String.valueOf(column.get("column"));
+            int score = columnName.equalsIgnoreCase(keyword) ? 42 : 30;
+            if (column.get("comment") != null && String.valueOf(column.get("comment")).toLowerCase(Locale.ROOT).contains(keyword.toLowerCase(Locale.ROOT))) {
+                score = Math.max(score, 34);
+            }
+            bump(hit, score, "字段 " + columnName);
+        }
+    }
+
+    private void applyGlossaryBoost(PublishedMeta meta, String question, List<String> keys, Map<String, Map<String, Object>> merged) {
+        Map<String, Object> catalog = semantic.publishedCatalog(meta.version);
+        Object glossaryRaw = catalog.get("glossary");
+        if (!(glossaryRaw instanceof Map<?, ?> glossary)) {
+            return;
+        }
+        Object termsRaw = glossary.get("terms");
+        if (!(termsRaw instanceof List<?> terms)) {
+            return;
+        }
+        String q = question.toLowerCase(Locale.ROOT);
+        for (Object item : terms) {
+            if (!(item instanceof Map<?, ?> term)) {
+                continue;
+            }
+            String name = String.valueOf(term.get("term") == null ? "" : term.get("term"));
+            String definition = String.valueOf(term.get("definition") == null ? "" : term.get("definition"));
+            boolean hit = (!name.isBlank() && q.contains(name.toLowerCase(Locale.ROOT)))
+                    || keys.stream().anyMatch(key -> name.toLowerCase(Locale.ROOT).contains(key.toLowerCase(Locale.ROOT))
+                    || definition.toLowerCase(Locale.ROOT).contains(key.toLowerCase(Locale.ROOT)));
+            if (!hit) {
+                continue;
+            }
+            String metricId = String.valueOf(term.get("metricId") == null ? "" : term.get("metricId"));
+            if (metricId.isBlank()) {
+                continue;
+            }
+            Object metricsRaw = catalog.get("metrics");
+            if (!(metricsRaw instanceof List<?> metrics)) {
+                continue;
+            }
+            for (Object metricRaw : metrics) {
+                if (!(metricRaw instanceof Map<?, ?> metric) || !metricId.equals(String.valueOf(metric.get("id")))) {
+                    continue;
+                }
+                String schemaName = String.valueOf(metric.get("schema") == null ? "" : metric.get("schema"));
+                String tableName = String.valueOf(metric.get("table") == null ? "" : metric.get("table"));
+                if (schemaName.isBlank() || tableName.isBlank() || meta.blocked(schemaName, tableName)) {
+                    continue;
+                }
+                Map<String, Object> table = tableHit(merged, schemaName, tableName, "TABLE", metric.get("title"));
+                bump(table, 36, "术语 " + name);
+            }
+        }
+    }
+
+    private static Map<String, Object> tableHit(Map<String, Map<String, Object>> merged,
+                                                String schema,
+                                                String name,
+                                                Object type,
+                                                Object comment) {
+        String key = (schema + "." + name).toLowerCase(Locale.ROOT);
+        return merged.computeIfAbsent(key, ignored -> {
+            Map<String, Object> hit = new LinkedHashMap<>();
+            hit.put("schema", schema);
+            hit.put("name", name);
+            hit.put("type", type);
+            hit.put("comment", comment);
+            hit.put("score", 0);
+            hit.put("reasons", new ArrayList<String>());
+            hit.put("matchedColumns", new ArrayList<Map<String, Object>>());
+            return hit;
+        });
+    }
+
+    private static void bump(Map<String, Object> hit, int score, String reason) {
+        hit.put("score", Math.max(scoreOf(hit), score));
+        @SuppressWarnings("unchecked")
+        List<String> reasons = (List<String>) hit.get("reasons");
+        if (reason != null && !reason.isBlank() && !reasons.contains(reason) && reasons.size() < 6) {
+            reasons.add(reason);
+        }
+        if ((hit.get("comment") == null || String.valueOf(hit.get("comment")).isBlank()) && hit.get("name") != null) {
+            // keep existing comment
+        }
+    }
+
+    private static int tableScore(String name, Object comment, String keyword, int baseScore) {
+        String table = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        String key = keyword.toLowerCase(Locale.ROOT);
+        int score = baseScore;
+        if (table.equals(key)) {
+            score = 100;
+        } else if (table.equals(key) || table.endsWith("_" + key)) {
+            score = 88;
+        } else if (table.contains(key)) {
+            score = Math.max(baseScore, 70);
+        } else if (comment != null && String.valueOf(comment).toLowerCase(Locale.ROOT).contains(key)) {
+            score = Math.max(baseScore, 48);
+        }
+        if (table.endsWith("_tmp") || table.endsWith("_temp") || table.contains("_tmp_") || table.contains("compression")) {
+            score -= 18;
+        }
+        return score;
+    }
+
+    private static int scoreTableName(String key) {
+        return key != null && key.length() >= 3 ? 55 : 40;
+    }
+
+    private static int scoreOf(Map<String, Object> hit) {
+        Object score = hit.get("score");
+        return score instanceof Number number ? number.intValue() : 0;
+    }
+
+    private static final Set<String> STOP_WORDS = Set.of(
+            "有多少条", "有多少", "多少条", "是多少", "请问", "帮我查", "帮我", "查询一下", "查询",
+            "一下", "什么", "哪些", "怎么", "如何", "看看", "统计", "分别", "以及", "还有",
+            "我想", "做一个", "做一张", "图表", "画图"
+    );
+    private static final List<String> DOMAIN_FRAGMENTS = List.of(
+            "任务令", "齐套率", "欠齐套率", "时欠", "欠齐套", "齐套", "欠料", "缺料", "工单", "供需匹配"
+    );
+    private static final Set<String> GENERIC_WORDS = Set.of(
+            "数量", "条数", "记录", "数据", "表", "the", "and", "for", "select", "from", "where"
+    );
+
+    private String safeJson(Object value) {
+        try {
+            String json = mapper.writeValueAsString(value);
+            return json.length() > 6000 ? json.substring(0, 6000) : json;
+        } catch (Exception ex) {
+            return String.valueOf(value);
+        }
+    }
+
+    private static long number(Object value, long fallback) {
+        if (value instanceof Number number) {
+            return number.longValue();
+        }
+        try {
+            return value == null ? fallback : Long.parseLong(String.valueOf(value));
+        } catch (NumberFormatException ex) {
+            return fallback;
+        }
+    }
+
+    private record PublishedMeta(String version, long datasourceId, String tenantId, Set<String> blocked, Set<String> pii) {
+        boolean blocked(String schema, String name) {
+            String table = name == null ? "" : name.toLowerCase(Locale.ROOT);
+            if (table.isBlank()) {
+                return false;
+            }
+            if (schema != null && !schema.isBlank() && blocked.contains((schema + "." + name).toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+            return blocked.contains(table);
+        }
+
+        boolean pii(String column) {
+            return column != null && pii.contains(column.toLowerCase(Locale.ROOT));
+        }
+    }
+}

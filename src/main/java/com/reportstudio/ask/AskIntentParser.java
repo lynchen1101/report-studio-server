@@ -120,40 +120,44 @@ public class AskIntentParser {
             return null;
         }
         if (question.contains("可用库存")) {
-            return catalog.require("available_inventory");
+            return named("available_inventory", best);
         }
         if (question.contains("准确率") && !question.contains("释放")) {
-            return catalog.require("mrp_accuracy");
+            return named("mrp_accuracy", best);
         }
         if (question.contains("预测") && (question.contains("释放") || question.contains("释放率"))) {
-            return catalog.require("forecast_release_rate");
+            return named("forecast_release_rate", best);
         }
         if (question.contains("叫料") && (question.contains("释放") || question.contains("释放率"))) {
-            return catalog.require("call_release_rate");
+            return named("call_release_rate", best);
         }
         if (question.contains("采购申请") || question.contains("PR释放") || question.contains("PR直接")
                 || ((question.contains("释放率") || question.contains("释放")) && question.toUpperCase(Locale.ROOT).contains("PR"))) {
-            return catalog.require("pr_release_rate");
+            return named("pr_release_rate", best);
         }
         if (question.contains("急单") || question.contains("紧急计划") || question.contains("紧急订单") || question.contains("加料")) {
-            return catalog.require("urgent_qty");
+            return named("urgent_qty", best);
         }
         if (question.contains("MPS") || question.contains("供需平衡") || question.contains("主计划均衡") || question.contains("均衡率")) {
-            return catalog.require("mps_balance");
+            return named("mps_balance", best);
         }
         if (question.contains("波动率") || question.contains("计划波动")) {
-            return catalog.require("plan_wave_rate");
+            return named("plan_wave_rate", best);
         }
         if (question.contains("满足率")) {
-            return catalog.require("demand_fulfill_rate");
+            return named("demand_fulfill_rate", best);
         }
         if (question.contains("达成率") || question.contains("承诺达成")) {
-            return catalog.require("commit_achieve_rate");
+            return named("commit_achieve_rate", best);
         }
         if (question.contains("手工RP") || question.contains("手工 RP") || question.contains("手工申请")) {
-            return catalog.require("manual_rp");
+            return named("manual_rp", best);
         }
         return best;
+    }
+
+    private SemanticCatalog.Metric named(String id, SemanticCatalog.Metric fallback) {
+        return catalog.find(id).orElse(fallback);
     }
 
     static String normalizePeriod(String raw) {

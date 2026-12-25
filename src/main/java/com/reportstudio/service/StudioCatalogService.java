@@ -23,17 +23,20 @@ public class StudioCatalogService {
     private final PasswordCipher cipher;
     private final QueryService queryService;
     private final DatasetRunner datasetsRunner;
+    private final ReportParamSync paramSync;
 
     public StudioCatalogService(DatasourceRepository datasources,
                                 DatasetRepository datasets,
                                 PasswordCipher cipher,
                                 QueryService queryService,
-                                DatasetRunner datasetsRunner) {
+                                DatasetRunner datasetsRunner,
+                                ReportParamSync paramSync) {
         this.datasources = datasources;
         this.datasets = datasets;
         this.cipher = cipher;
         this.queryService = queryService;
         this.datasetsRunner = datasetsRunner;
+        this.paramSync = paramSync;
     }
 
     public List<DatasourceView> listDatasources() {
@@ -114,6 +117,7 @@ public class StudioCatalogService {
         requireReport(reportId);
         Dataset dataset = requiredDataset(datasetId);
         datasets.link(reportId, datasetId);
+        paramSync.persist(reportId);
         return dataset;
     }
 
@@ -132,6 +136,7 @@ public class StudioCatalogService {
         requireReport(reportId);
         requireReport(fromReportId);
         datasets.copyLinks(fromReportId, reportId);
+        paramSync.persist(reportId);
     }
 
     public Dataset createDataset(String name, Long datasourceId, String sql, String kind, Long reportId) {
@@ -148,6 +153,7 @@ public class StudioCatalogService {
         long id = datasets.insert(datasetName, sourceId, body, datasetKind);
         if (reportId != null) {
             datasets.link(reportId, id);
+            paramSync.persist(reportId);
         }
         return datasets.findById(id).orElseThrow();
     }
@@ -173,6 +179,7 @@ public class StudioCatalogService {
         }
         String nextSql = sql == null ? current.sql() : normalizeBody(datasetKind, sql);
         datasets.update(id, datasetName, sourceId, nextSql, datasetKind);
+        paramSync.persistForDataset(id);
         return datasets.findById(id).orElseThrow();
     }
 

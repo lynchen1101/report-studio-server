@@ -67,6 +67,11 @@ public class QueryService {
 
     public QueryResult query(String jdbcUrl, String username, String password, String driverClass, String sql,
                              Map<String, String> params) {
+        return query(jdbcUrl, username, password, driverClass, sql, params, maxRows);
+    }
+
+    public QueryResult query(String jdbcUrl, String username, String password, String driverClass, String sql,
+                             Map<String, String> params, int rowLimit) {
         String checked = SqlGuard.validate(sql);
         NamedSql.Prepared prepared = NamedSql.prepare(checked);
         String url = JdbcDrivers.requireUrl(jdbcUrl);
@@ -77,7 +82,7 @@ public class QueryService {
             throw new IllegalArgumentException("找不到驱动：" + driver);
         }
         try (Connection connection = open(url, username, password)) {
-            return execute(connection, prepared, params, false);
+            return execute(connection, prepared, params, false, rowLimit);
         } catch (SQLException ex) {
             throw new IllegalArgumentException("查询失败：" + ex.getMessage());
         }
@@ -87,16 +92,17 @@ public class QueryService {
         String checked = SqlGuard.validate(sql);
         NamedSql.Prepared prepared = NamedSql.prepare(checked);
         try (Connection connection = dataSource.getConnection()) {
-            return execute(connection, prepared, params, true);
+            return execute(connection, prepared, params, true, maxRows);
         } catch (SQLException ex) {
             throw new IllegalArgumentException("查询失败：" + ex.getMessage());
         }
     }
 
     private QueryResult execute(Connection connection, NamedSql.Prepared prepared,
-                                Map<String, String> params, boolean parseJson) throws SQLException {
+                                Map<String, String> params, boolean parseJson, int rowLimit) throws SQLException {
+        int limit = rowLimit <= 0 ? maxRows : rowLimit;
         try (PreparedStatement statement = connection.prepareStatement(prepared.sql())) {
-            statement.setMaxRows(maxRows + 1);
+            statement.setMaxRows(limit + 1);
             statement.setQueryTimeout(30);
             bind(statement, prepared.names(), params);
             try (ResultSet rs = statement.executeQuery()) {
@@ -105,7 +111,7 @@ public class QueryService {
                 List<Map<String, Object>> rows = new ArrayList<>();
                 boolean truncated = false;
                 while (rs.next()) {
-                    if (rows.size() >= maxRows) {
+                    if (rows.size() >= limit) {
                         truncated = true;
                         break;
                     }

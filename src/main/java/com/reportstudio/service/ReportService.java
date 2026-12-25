@@ -42,19 +42,22 @@ public class ReportService {
     private final TemplateExpander expander;
     private final ExcelExporter exporter;
     private final PdfExporter pdfExporter;
+    private final ReportParamSync paramSync;
 
     public ReportService(ReportRepository reports,
                          DatasetRepository datasets,
                          DatasetRunner datasetRunner,
                          TemplateExpander expander,
                          ExcelExporter exporter,
-                         PdfExporter pdfExporter) {
+                         PdfExporter pdfExporter,
+                         ReportParamSync paramSync) {
         this.reports = reports;
         this.datasets = datasets;
         this.datasetRunner = datasetRunner;
         this.expander = expander;
         this.exporter = exporter;
         this.pdfExporter = pdfExporter;
+        this.paramSync = paramSync;
     }
 
     public List<ReportSummary> list() {
@@ -96,7 +99,9 @@ public class ReportService {
         if (detail.deletedAt() != null) {
             throw new NoSuchElementException("报表不存在");
         }
-        return detail;
+        ReportTemplate template = paramSync.mergeInto(detail.template(), id);
+        return new ReportDetail(detail.id(), detail.name(), detail.description(), template, detail.updatedAt(),
+                detail.categoryId(), detail.deletedAt(), detail.kind(), detail.entryPath());
     }
 
     public List<ReportSummary> listDeleted() {

@@ -35,6 +35,8 @@ public class SchemaMigrator {
             ensureUpdatedAtTriggers();
             ensureReportPresentation();
             ensureMpsObjects();
+            ensureSemanticTables();
+            ensureAskTables();
             linkDatasetsAlreadyUsed();
             return;
         }
@@ -64,7 +66,159 @@ public class SchemaMigrator {
                 """);
         ensureMpsQuietly("数据集", this::ensureMpsDatasets);
         ensureReportPresentation();
+        ensureSemanticTables();
+        ensureAskTables();
         linkDatasetsAlreadyUsed();
+    }
+
+    private void ensureSemanticTables() {
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS rs_semantic_metric (
+                  id VARCHAR(64) PRIMARY KEY,
+                  title VARCHAR(128) NOT NULL,
+                  domain VARCHAR(64) NOT NULL,
+                  status VARCHAR(16) NOT NULL,
+                  certified BOOLEAN NOT NULL DEFAULT FALSE,
+                  published_version VARCHAR(32) NULL,
+                  ever_published BOOLEAN NOT NULL DEFAULT FALSE,
+                  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS rs_semantic_metric_draft (
+                  metric_id VARCHAR(64) PRIMARY KEY,
+                  definition_json TEXT NOT NULL,
+                  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS rs_semantic_release (
+                  version VARCHAR(32) PRIMARY KEY,
+                  summary VARCHAR(512) NOT NULL,
+                  publisher VARCHAR(64) NOT NULL,
+                  glossary_json TEXT NOT NULL,
+                  metadata_json TEXT NULL,
+                  published_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                  current_flag BOOLEAN NOT NULL DEFAULT FALSE
+                )
+                """);
+        try {
+            jdbc.execute("ALTER TABLE rs_semantic_release ADD COLUMN IF NOT EXISTS metadata_json TEXT");
+        } catch (Exception ignored) {
+            // 旧库补列失败时，后续读写会回退到默认元数据。
+        }
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS rs_semantic_release_item (
+                  version VARCHAR(32) NOT NULL,
+                  metric_id VARCHAR(64) NOT NULL,
+                  definition_json TEXT NOT NULL,
+                  PRIMARY KEY (version, metric_id)
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS rs_semantic_example (
+                  metric_id VARCHAR(64) NOT NULL,
+                  example_id VARCHAR(128) NOT NULL,
+                  question VARCHAR(512) NOT NULL,
+                  semantic_query_json TEXT NOT NULL,
+                  PRIMARY KEY (metric_id, example_id)
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS rs_semantic_glossary (
+                  id VARCHAR(32) PRIMARY KEY,
+                  glossary_json TEXT NOT NULL,
+                  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS rs_llm_config (
+                  id INT PRIMARY KEY,
+                  base_url VARCHAR(512) NOT NULL,
+                  api_key_enc TEXT NOT NULL,
+                  model VARCHAR(128) NOT NULL,
+                  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """);
+    }
+
+    private void ensureAskTables() {
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS rs_ask_conversation (
+                  id VARCHAR(32) PRIMARY KEY,
+                  title VARCHAR(200) NOT NULL,
+                  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS rs_ask_message (
+                  id VARCHAR(32) PRIMARY KEY,
+                  conversation_id VARCHAR(32) NOT NULL,
+                  role VARCHAR(16) NOT NULL,
+                  text TEXT NOT NULL,
+                  answer_json TEXT,
+                  pending_question VARCHAR(200),
+                  error VARCHAR(64),
+                  feedback VARCHAR(16),
+                  feedback_note TEXT,
+                  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS rs_ask_favorite (
+                  id VARCHAR(32) PRIMARY KEY,
+                  question VARCHAR(200) NOT NULL,
+                  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS rs_ask_eval_case (
+                  id VARCHAR(64) PRIMARY KEY,
+                  question VARCHAR(200) NOT NULL,
+                  expect_metric_id VARCHAR(64),
+                  enabled BOOLEAN NOT NULL DEFAULT TRUE
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS rs_ask_eval_run (
+                  id VARCHAR(32) PRIMARY KEY,
+                  started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                  finished_at TIMESTAMP,
+                  total INT NOT NULL DEFAULT 0,
+                  passed INT NOT NULL DEFAULT 0,
+                  detail_json TEXT
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS rs_ask_document (
+                  id VARCHAR(32) PRIMARY KEY,
+                  title VARCHAR(200) NOT NULL,
+                  tags VARCHAR(200),
+                  content TEXT NOT NULL,
+                  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """);
+        Integer docs = jdbc.queryForObject("SELECT COUNT(*) FROM rs_ask_document", Integer.class);
+        if (docs == null || docs == 0) {
+            jdbc.update("""
+                    INSERT INTO rs_ask_document (id, title, tags, content, enabled)
+                    VALUES (?, ?, ?, ?, TRUE)
+                    """, "doc-w1-w9", "W1-W9 与 M1-M6", "计划桶,W1-W9,M1-M6",
+                    "W1-W9 是周计划桶，M1-M6 是月计划桶。两套口径不能相加。问计划需求时要先确认看周桶还是月桶。");
+            jdbc.update("""
+                    INSERT INTO rs_ask_document (id, title, tags, content, enabled)
+                    VALUES (?, ?, ?, ?, TRUE)
+                    """, "doc-kitting", "任务令时欠齐套率", "任务令,齐套率,时欠,欠齐套率",
+                    "任务令时欠齐套率目前没有已发布认证口径。探索查询前需要确认统计对象、分子分母、时间范围和拆分维度。常见分子是欠料任务令数或欠料数量，分母是任务令总数或需求数量。");
+            jdbc.update("""
+                    INSERT INTO rs_ask_document (id, title, tags, content, enabled)
+                    VALUES (?, ?, ?, ?, TRUE)
+                    """, "doc-ask-sql", "探索 SQL 确认", "探索查询,SQL确认",
+                    "语义层未覆盖的问题会先生成只读 SQL。页面展示 SQL 后，需要确认才会真正查询。已发布指标仍按认证口径直接查询。");
+        }
     }
 
     private void ensureMpsObjects() {

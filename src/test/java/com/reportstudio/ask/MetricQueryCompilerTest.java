@@ -38,4 +38,21 @@ class MetricQueryCompilerTest {
         assertTrue(query.sql().contains("合计"));
         assertTrue(query.sql().contains("bk_qty_001"));
     }
+
+    @Test
+    void compileSqlTemplateOverridesJavaBranch() {
+        var definition = catalog.root().path("metrics").get(0).deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) definition).put("id", "custom_metric");
+        ((com.fasterxml.jackson.databind.node.ObjectNode) definition).put("compileSql",
+                "select count(*) as row_count from themetis_data.stg_sales_order where tenant_id = cast(:tenant_id as bigint)");
+        SemanticCatalog.Metric metric = SemanticCatalog.readMetric(definition);
+        SemanticCatalog view = catalog.overlay(metric);
+        MetricQueryCompiler templated = new MetricQueryCompiler(view);
+        AskIntent intent = new AskIntent("自定义指标", "custom_metric", null, true, "MRP_PLAN", null, null, 50,
+                "2026-10-01", "2026-12-09", null);
+        CompiledQuery query = templated.compile(intent, null);
+        SqlGuard.validate(query.sql());
+        assertTrue(query.sql().contains("stg_sales_order"));
+        assertTrue(query.sql().contains("row_count"));
+    }
 }

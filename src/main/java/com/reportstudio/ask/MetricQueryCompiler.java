@@ -23,7 +23,7 @@ public class MetricQueryCompiler {
     public CompiledQuery compile(AskIntent intent, String resolvedPeriod) {
         String metricId = intent.metricId();
         Map<String, String> params = new LinkedHashMap<>();
-        params.put("tenant_id", catalog.defaultTenant());
+        params.put("tenant_id", AskQueryContext.tenant(catalog.defaultTenant()));
         params.put("period", resolvedPeriod);
         params.put("figure_code", intent.figureCode());
         params.put("organization_code", blankToNull(intent.organizationCode()));
@@ -35,6 +35,11 @@ public class MetricQueryCompiler {
         caveats.add(metric.formula());
         if (!metric.certified()) {
             caveats.add("该指标尚未绑定认证报表，结果按探索性口径返回。");
+        }
+        if (metric.compileSql() != null && !metric.compileSql().isBlank()) {
+            caveats.add("该指标按配置的 SQL 模板编译。");
+            boolean compute = "sql_then_compute".equals(metric.compileStrategy());
+            return new CompiledQuery(metric.compileSql(), params, caveats, "template", compute);
         }
         return switch (metricId) {
             case "planning_demand" -> planning(intent, params, caveats);
@@ -63,6 +68,10 @@ public class MetricQueryCompiler {
     }
 
     public String latestPeriodSql(String metricId) {
+        SemanticCatalog.Metric metric = catalog.find(metricId).orElse(null);
+        if (metric != null && metric.latestPeriodSql() != null && !metric.latestPeriodSql().isBlank()) {
+            return metric.latestPeriodSql();
+        }
         return switch (metricId) {
             case "planning_demand" -> """
                     select planning_period_code as period
