@@ -168,6 +168,8 @@ public class AskDataService {
                 return explore.guide(question, view.version());
             }
             answer.put("matched", false);
+            answer.put("kind", AnswerKind.UNRESOLVED.value());
+            answer.put("explorationAvailable", llm.enabled());
             answer.put("needsExploration", true);
             answer.put("conclusion", "未命中已发布指标。请继续检索元数据；仍不能确定统计对象、分子分母、时间或图表维度时，需要向用户确认。");
             answer.put("suggestions", view.search(question).stream().limit(6).map(this::metricCard).toList());
@@ -178,6 +180,7 @@ public class AskDataService {
         CompiledQuery compiled = queryCompiler.compile(intent, period);
         SqlGuard.validate(compiled.sql());
         answer.put("matched", true);
+        answer.put("kind", AnswerKind.CERTIFIED.value());
         answer.put("metricId", metric.id());
         answer.put("exampleId", view.exampleId(metric.id(), question));
         answer.put("metric", metricCard(metric));
@@ -376,6 +379,7 @@ public class AskDataService {
         String titles = metrics.stream().limit(8).map(SemanticCatalog.Metric::title).reduce((a, b) -> a + "、" + b).orElse("已发布指标");
         answer.put("matched", false);
         answer.put("certified", false);
+        answer.put("kind", AnswerKind.CAPABILITY.value());
         answer.put("llmEnabled", true);
         answer.put("conclusion", "我可以回答两类问题。一类是已发布指标，例如" + titles
                 + "。另一类是语义层尚未覆盖的问题，我会按数据源元数据生成只读 SQL 做探索性查询。"

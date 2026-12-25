@@ -219,6 +219,55 @@ public class SchemaMigrator {
                     """, "doc-ask-sql", "探索 SQL 确认", "探索查询,SQL确认",
                     "语义层未覆盖的问题会先生成只读 SQL。页面展示 SQL 后，需要确认才会真正查询。已发布指标仍按认证口径直接查询。");
         }
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS rs_ask_retrieve_doc (
+                  id VARCHAR(64) PRIMARY KEY,
+                  datasource_id BIGINT NOT NULL,
+                  kind VARCHAR(16) NOT NULL,
+                  ref_key VARCHAR(256) NOT NULL,
+                  title TEXT,
+                  body TEXT,
+                  extra_json TEXT,
+                  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                  UNIQUE (datasource_id, kind, ref_key)
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS rs_ask_sql_example (
+                  id VARCHAR(32) PRIMARY KEY,
+                  datasource_id BIGINT NOT NULL,
+                  tenant_id VARCHAR(64),
+                   question TEXT NOT NULL,
+                   sql_text TEXT NOT NULL,
+                   schema_name VARCHAR(128),
+                   table_name VARCHAR(128),
+                   reviewed BOOLEAN NOT NULL DEFAULT FALSE,
+                   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                 )
+                 """);
+        ensureSqlExampleReviewColumn();
+    }
+
+    private void ensureSqlExampleReviewColumn() {
+        if (postgres) {
+            try {
+                jdbc.execute("ALTER TABLE rs_ask_sql_example ADD COLUMN IF NOT EXISTS reviewed BOOLEAN NOT NULL DEFAULT TRUE");
+                jdbc.execute("ALTER TABLE rs_ask_sql_example ALTER COLUMN reviewed SET DEFAULT FALSE");
+            } catch (RuntimeException ex) {
+                LOG.warn("补齐 SQL 样例审核字段失败：{}", ex.getMessage());
+            }
+            return;
+        }
+        try {
+            jdbc.execute("ALTER TABLE rs_ask_sql_example ADD COLUMN reviewed BOOLEAN NOT NULL DEFAULT TRUE");
+        } catch (RuntimeException ignored) {
+            // Column already exists.
+        }
+        try {
+            jdbc.execute("ALTER TABLE rs_ask_sql_example MODIFY COLUMN reviewed BOOLEAN NOT NULL DEFAULT FALSE");
+        } catch (RuntimeException ex) {
+            LOG.warn("设置 SQL 样例审核字段默认值失败：{}", ex.getMessage());
+        }
     }
 
     private void ensureMpsObjects() {

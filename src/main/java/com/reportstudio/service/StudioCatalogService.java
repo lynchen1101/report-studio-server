@@ -10,6 +10,7 @@ import com.reportstudio.query.QueryResult;
 import com.reportstudio.query.QueryService;
 import com.reportstudio.repo.DatasetRepository;
 import com.reportstudio.repo.DatasourceRepository;
+import com.reportstudio.security.OutboundPolicy;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
@@ -24,19 +25,22 @@ public class StudioCatalogService {
     private final QueryService queryService;
     private final DatasetRunner datasetsRunner;
     private final ReportParamSync paramSync;
+    private final OutboundPolicy outboundPolicy;
 
     public StudioCatalogService(DatasourceRepository datasources,
                                 DatasetRepository datasets,
                                 PasswordCipher cipher,
                                 QueryService queryService,
                                 DatasetRunner datasetsRunner,
-                                ReportParamSync paramSync) {
+                                ReportParamSync paramSync,
+                                OutboundPolicy outboundPolicy) {
         this.datasources = datasources;
         this.datasets = datasets;
         this.cipher = cipher;
         this.queryService = queryService;
         this.datasetsRunner = datasetsRunner;
         this.paramSync = paramSync;
+        this.outboundPolicy = outboundPolicy;
     }
 
     public List<DatasourceView> listDatasources() {
@@ -49,6 +53,7 @@ public class StudioCatalogService {
             throw new IllegalArgumentException("数据源名称已存在");
         }
         String url = JdbcDrivers.requireUrl(jdbcUrl);
+        outboundPolicy.requireJdbcHostAllowed(url);
         String driver = driver(url, driverClass);
         String user = username == null ? "" : username.trim();
         queryService.testConnection(url, user, password == null ? "" : password, driver);
@@ -63,6 +68,9 @@ public class StudioCatalogService {
             throw new IllegalArgumentException("数据源名称已存在");
         });
         String url = jdbcUrl == null ? current.jdbcUrl() : JdbcDrivers.requireUrl(jdbcUrl);
+        if (jdbcUrl != null && !url.equals(current.jdbcUrl())) {
+            outboundPolicy.requireJdbcHostAllowed(url);
+        }
         String driver = driver(url, driverClass == null ? current.driverClass() : driverClass);
         String user = username == null ? current.username() : username.trim();
         String plain = password == null || password.isBlank() ? cipher.decrypt(current.passwordEnc()) : password;
@@ -85,8 +93,10 @@ public class StudioCatalogService {
     }
 
     public void testDatasource(String jdbcUrl, String username, String password, String driverClass) {
-        queryService.testConnection(JdbcDrivers.requireUrl(jdbcUrl), username == null ? "" : username.trim(),
-                password == null ? "" : password, driver(jdbcUrl, driverClass));
+        String url = JdbcDrivers.requireUrl(jdbcUrl);
+        outboundPolicy.requireJdbcHostAllowed(url);
+        queryService.testConnection(url, username == null ? "" : username.trim(),
+                password == null ? "" : password, driver(url, driverClass));
     }
 
     public List<String> tables(long id) {
@@ -150,6 +160,9 @@ public class StudioCatalogService {
         String datasetKind = normalizeKind(kind);
         Long sourceId = sourceFor(datasetKind, datasourceId);
         String body = normalizeBody(datasetKind, sql);
+        if ("api".equals(datasetKind)) {
+            outboundPolicy.requireHttpUrlAllowed(body);
+        }
         long id = datasets.insert(datasetName, sourceId, body, datasetKind);
         if (reportId != null) {
             datasets.link(reportId, id);
@@ -178,6 +191,9 @@ public class StudioCatalogService {
             sourceId = null;
         }
         String nextSql = sql == null ? current.sql() : normalizeBody(datasetKind, sql);
+        if ("api".equals(datasetKind)) {
+            outboundPolicy.requireHttpUrlAllowed(nextSql);
+        }
         datasets.update(id, datasetName, sourceId, nextSql, datasetKind);
         paramSync.persistForDataset(id);
         return datasets.findById(id).orElseThrow();

@@ -10,6 +10,7 @@ import com.reportstudio.query.QueryResult;
 import com.reportstudio.query.QueryService;
 import com.reportstudio.query.ReportDatasetBean;
 import com.reportstudio.repo.DatasourceRepository;
+import com.reportstudio.security.OutboundPolicy;
 import org.springframework.beans.factory.NoSuchBeanDefinitionException;
 import org.springframework.context.ApplicationContext;
 import org.springframework.stereotype.Service;
@@ -35,6 +36,7 @@ public class DatasetRunner {
     private final PasswordCipher cipher;
     private final ApplicationContext context;
     private final ObjectMapper mapper;
+    private final OutboundPolicy outboundPolicy;
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
             .followRedirects(HttpClient.Redirect.NEVER)
@@ -44,12 +46,14 @@ public class DatasetRunner {
                          DatasourceRepository datasources,
                          PasswordCipher cipher,
                          ApplicationContext context,
-                         ObjectMapper mapper) {
+                         ObjectMapper mapper,
+                         OutboundPolicy outboundPolicy) {
         this.queryService = queryService;
         this.datasources = datasources;
         this.cipher = cipher;
         this.context = context;
         this.mapper = mapper;
+        this.outboundPolicy = outboundPolicy;
     }
 
     public QueryResult run(Dataset dataset, Map<String, String> params) {
@@ -74,6 +78,7 @@ public class DatasetRunner {
 
     private QueryResult api(String rawUrl, Map<String, String> params) {
         String url = applyParams(rawUrl, params);
+        outboundPolicy.requireHttpUrlAllowed(url);
         try {
             HttpRequest request = HttpRequest.newBuilder(URI.create(url))
                     .timeout(Duration.ofSeconds(8))

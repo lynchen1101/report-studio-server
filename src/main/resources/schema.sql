@@ -180,3 +180,27 @@ CREATE TABLE IF NOT EXISTS rs_ask_document (
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS rs_ask_retrieve_doc (
+  id VARCHAR(64) PRIMARY KEY,
+  datasource_id BIGINT NOT NULL,
+  kind VARCHAR(16) NOT NULL,
+  ref_key VARCHAR(256) NOT NULL,
+  title TEXT,
+  body TEXT,
+  extra_json TEXT,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (datasource_id, kind, ref_key)
+);
+
+CREATE TABLE IF NOT EXISTS rs_ask_sql_example (
+  id VARCHAR(32) PRIMARY KEY,
+  datasource_id BIGINT NOT NULL,
+  tenant_id VARCHAR(64),
+  question TEXT NOT NULL,
+  sql_text TEXT NOT NULL,
+  schema_name VARCHAR(128),
+  table_name VARCHAR(128),
+  reviewed BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

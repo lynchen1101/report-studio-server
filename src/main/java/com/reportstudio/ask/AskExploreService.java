@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.reportstudio.crypto.PasswordCipher;
 import com.reportstudio.model.Datasource;
+import com.reportstudio.observability.AskMetrics;
 import com.reportstudio.query.QueryResult;
 import com.reportstudio.query.QueryService;
 import com.reportstudio.query.SchemaCatalogService;
@@ -17,6 +18,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -24,6 +26,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Service
 public class AskExploreService {
@@ -34,6 +38,9 @@ public class AskExploreService {
     private final PasswordCipher cipher;
     private final LlmClient llm;
     private final ObjectMapper mapper;
+    private final AskRetrieveService retrieve;
+    private final AskPreviewStore previews;
+    private final AskMetrics metrics;
     private volatile String searchCacheKey = "";
     private volatile long searchCacheAt;
     private volatile Map<String, Object> searchCache;
@@ -44,7 +51,10 @@ public class AskExploreService {
                              DatasourceRepository datasources,
                              PasswordCipher cipher,
                              LlmClient llm,
-                             ObjectMapper mapper) {
+                             ObjectMapper mapper,
+                             AskRetrieveService retrieve,
+                             AskPreviewStore previews,
+                             AskMetrics metrics) {
         this.semantic = semantic;
         this.schemas = schemas;
         this.queryService = queryService;
@@ -52,6 +62,18 @@ public class AskExploreService {
         this.cipher = cipher;
         this.llm = llm;
         this.mapper = mapper;
+        this.retrieve = retrieve;
+        this.previews = previews;
+        this.metrics = metrics;
+    }
+
+    public boolean canExplore() {
+        return llm.enabled();
+    }
+
+    public List<Map<String, Object>> recalledExamples(String question) {
+        PublishedMeta meta = published();
+        return retrieve.recallExamples(question, meta.datasourceId, meta.tenantId);
     }
 
     public Map<String, Object> catalog() {
@@ -66,7 +88,7 @@ public class AskExploreService {
     public Map<String, Object> search(String query) {
         String keyword = query == null ? "" : query.trim();
         PublishedMeta meta = published();
-        String cacheKey = keyword + "|" + meta.datasourceId + "|" + meta.tenantId;
+        String cacheKey = keyword + "|" + meta.datasourceId + "|" + meta.tenantId + "|" + meta.version + "|" + meta.blocked;
         long now = System.currentTimeMillis();
         if (cacheKey.equals(searchCacheKey) && searchCache != null && now - searchCacheAt < 180_000) {
             return searchCache;
@@ -83,6 +105,38 @@ public class AskExploreService {
                 collectColumnHits(meta, key, merged);
             }
             applyGlossaryBoost(meta, keyword, keys, merged);
+        }
+        String retrieveMode = "keyword";
+        List<Map<String, Object>> documents = List.of();
+        List<Map<String, Object>> examples = List.of();
+        List<Map<String, Object>> glossaryHits = List.of();
+        if (!keyword.isBlank()) {
+            try {
+                Map<String, Object> retrieved = retrieve.search(keyword, meta.datasourceId, meta.tenantId, meta.blocked);
+                mergeRetrievedTables(merged, retrieved, meta);
+                @SuppressWarnings("unchecked")
+                List<String> expanded = (List<String>) retrieved.getOrDefault("keywords", List.of());
+                if (!expanded.isEmpty()) {
+                    LinkedHashSet<String> combined = new LinkedHashSet<>(keys);
+                    combined.addAll(expanded);
+                    keys = new ArrayList<>(combined);
+                    if (keys.size() > 12) {
+                        keys = new ArrayList<>(keys.subList(0, 12));
+                    }
+                    for (String key : expanded) {
+                        if (!keywordsOf(keyword).contains(key)) {
+                            collectTableHits(meta, schemaRows, key, merged, scoreTableName(key));
+                            collectColumnHits(meta, key, merged);
+                        }
+                    }
+                }
+                documents = castHits(retrieved.get("documents"));
+                examples = castHits(retrieved.get("examples"));
+                glossaryHits = castHits(retrieved.get("glossary"));
+                retrieveMode = "index+keyword";
+            } catch (RuntimeException ignored) {
+                retrieveMode = "keyword";
+            }
         }
         List<Map<String, Object>> hits = new ArrayList<>(merged.values());
         hits.sort((a, b) -> {
@@ -106,6 +160,10 @@ public class AskExploreService {
         out.put("query", keyword);
         out.put("keywords", keys);
         out.put("tables", hits);
+        out.put("documents", documents);
+        out.put("examples", examples);
+        out.put("glossary", glossaryHits);
+        out.put("retrieveMode", retrieveMode);
         searchCacheKey = cacheKey;
         searchCacheAt = System.currentTimeMillis();
         searchCache = out;
@@ -136,8 +194,7 @@ public class AskExploreService {
 
     public Map<String, Object> query(String sql, Map<String, String> params) {
         PublishedMeta meta = published();
-        String checked = SqlGuard.validate(sql);
-        rejectBlockedTables(checked, meta);
+        String checked = validateExplorationSql(sql, meta);
         Datasource source = datasources.findById(meta.datasourceId)
                 .orElseThrow(() -> new IllegalArgumentException("数据源不存在"));
         QueryResult result = queryService.query(
@@ -169,13 +226,13 @@ public class AskExploreService {
         out.put("datasourceId", meta.datasourceId);
         out.put("semanticVersion", meta.version);
         out.put("certified", false);
+        out.put("kind", AnswerKind.EXPLORATORY.value());
         return out;
     }
 
     public Map<String, Object> preview(String sql) {
         PublishedMeta meta = published();
-        String checked = SqlGuard.validate(sql);
-        rejectBlockedTables(checked, meta);
+        String checked = validateExplorationSql(sql, meta);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("queryId", "");
         out.put("sql", checked);
@@ -186,8 +243,10 @@ public class AskExploreService {
         out.put("tenantId", meta.tenantId);
         out.put("datasourceId", meta.datasourceId);
         out.put("semanticVersion", meta.version);
+        out.put("previewId", previews.create(checked, meta.version, meta.datasourceId, meta.tenantId));
         out.put("certified", false);
         out.put("matched", true);
+        out.put("kind", AnswerKind.EXPLORATORY.value());
         out.put("needsSqlConfirm", true);
         out.put("conclusion", "已生成探索性只读 SQL，确认后才会执行查询。");
         out.put("caveats", List.of("这是探索性查询，结果未纳入已发布指标口径。确认前不会执行。"));
@@ -217,6 +276,8 @@ public class AskExploreService {
                 described.add(table(String.valueOf(hit.get("schema")), String.valueOf(hit.get("name"))));
             }
         }
+        PublishedMeta meta = published();
+        List<Map<String, Object>> examples = retrieve.recallExamples(question, meta.datasourceId, meta.tenantId);
         String generated = llm.complete(
                 """
                 你是 Report Studio 问数助手。根据给定元数据生成一条只读 PostgreSQL SELECT。
@@ -224,8 +285,10 @@ public class AskExploreService {
                 必须使用 schema.table，默认加上 tenant_id = %s（如果该表有 tenant_id）。
                 不要查询已屏蔽表，不要写操作，不要 SELECT * 扫大表，明细必须 LIMIT 50。
                 优先聚合统计，必须带过滤条件，避免无过滤全表扫描。统计对象、分子分母或时间范围不明确时不要猜测口径，直接返回 {"sql":"","reason":"need_clarify"}。
-                """.formatted(published().tenantId),
+                如果提供了已确认问句-SQL 样例，优先参考相近样例的表和写法，但仍要按当前问题改写。
+                """.formatted(meta.tenantId),
                 "问题：" + question + "\n候选表结构：\n" + safeJson(described)
+                        + (examples.isEmpty() ? "" : "\n已确认问句-SQL 样例：\n" + safeJson(examples))
         );
         String sql = extractSql(generated);
         if (sql == null) {
@@ -239,14 +302,22 @@ public class AskExploreService {
             pending.put("semanticVersion", semanticVersion == null ? pending.get("semanticVersion") : semanticVersion);
             pending.put("formula", "语义层未覆盖，按数据源元数据生成只读 SQL");
             pending.put("conclusion", "已按数据源元数据生成只读 SQL。请确认后再执行查询。");
+            if (!examples.isEmpty()) {
+                pending.put("sqlExamples", examples);
+            }
             return pending;
         } catch (RuntimeException ex) {
             return null;
         }
     }
 
-    public Map<String, Object> confirm(String question, String sql, String semanticVersion) {
-        Map<String, Object> result = query(sql, Map.of());
+    public Map<String, Object> confirm(String question, String sql, String semanticVersion, String previewId) {
+        PublishedMeta meta = published();
+        String checked = validateExplorationSql(sql, meta);
+        if (!previews.consume(previewId, checked, meta.version, meta.datasourceId, meta.tenantId)) {
+            throw new IllegalArgumentException("探索 SQL 预览已失效或不匹配，请重新生成 SQL 后再确认");
+        }
+        Map<String, Object> result = query(checked, Map.of());
         String conclusion = llm.enabled() ? llm.complete(
                 "你是 Report Studio 问数助手。这是语义层未覆盖的探索性查询。只能根据 SQL 结果作答，不要编造数字。先给结论，再说明这不是已认证指标口径。",
                 "问题：" + question + "\nSQL：" + sql + "\n结果：" + safeJson(result.get("rows"))
@@ -257,6 +328,7 @@ public class AskExploreService {
         answer.put("askedAt", Instant.now().toString());
         answer.put("matched", true);
         answer.put("certified", false);
+        answer.put("kind", AnswerKind.EXPLORATORY.value());
         answer.put("llmEnabled", llm.enabled());
         answer.put("semanticVersion", semanticVersion == null ? result.get("semanticVersion") : semanticVersion);
         answer.put("tenantId", result.get("tenantId"));
@@ -272,6 +344,12 @@ public class AskExploreService {
         answer.put("conclusion", conclusion == null || conclusion.isBlank()
                 ? "已按数据源元数据查出 " + result.get("rowCount") + " 行。详见下表。"
                 : conclusion.trim());
+        retrieve.saveExample(question, String.valueOf(result.get("sql")),
+                number(result.get("datasourceId"), published().datasourceId),
+                String.valueOf(result.get("tenantId")),
+                firstTablePart(String.valueOf(result.get("sql")), true),
+                firstTablePart(String.valueOf(result.get("sql")), false));
+        searchCache = null;
         return answer;
     }
 
@@ -344,6 +422,8 @@ public class AskExploreService {
         answer.put("askedAt", Instant.now().toString());
         answer.put("matched", false);
         answer.put("certified", false);
+        answer.put("kind", options.isEmpty() ? AnswerKind.NOT_FOUND.value() : AnswerKind.CLARIFICATION.value());
+        answer.put("explorationAvailable", llm.enabled());
         answer.put("needsClarification", !options.isEmpty());
         answer.put("semanticVersion", semanticVersion == null || semanticVersion.isBlank()
                 ? found.get("semanticVersion") : semanticVersion);
@@ -352,6 +432,101 @@ public class AskExploreService {
         answer.put("clarifications", options);
         answer.put("keywords", keywords);
         return answer;
+    }
+
+    private void validateTenantScope(String sql, PublishedMeta meta) {
+        Statement statement;
+        try {
+            statement = CCJSqlParserUtil.parse(sql);
+        } catch (Exception ex) {
+            throw new IllegalArgumentException("SQL 无法解析：" + ex.getMessage());
+        }
+        List<String> tables = new TablesNamesFinder().getTableList(statement);
+        if (tables.isEmpty()) {
+            return;
+        }
+        Set<String> tenantTables = new HashSet<>();
+        for (Map<String, Object> column : schemas.listColumns(meta.datasourceId)) {
+            if (!"tenant_id".equalsIgnoreCase(String.valueOf(column.get("column")))) {
+                continue;
+            }
+            String schema = column.get("schema") == null ? "" : String.valueOf(column.get("schema")).toLowerCase(Locale.ROOT);
+            String table = column.get("table") == null ? "" : String.valueOf(column.get("table")).toLowerCase(Locale.ROOT);
+            if (!table.isBlank()) {
+                tenantTables.add(table);
+                if (!schema.isBlank()) {
+                    tenantTables.add(schema + "." + table);
+                }
+            }
+        }
+        boolean requiresTenant = false;
+        for (String raw : tables) {
+            String normalized = raw.replace("\"", "").replace("`", "").toLowerCase(Locale.ROOT);
+            if (tenantTables.contains(normalized)) {
+                requiresTenant = true;
+                break;
+            }
+            int dot = normalized.lastIndexOf('.');
+            if (dot >= 0 && tenantTables.contains(normalized.substring(dot + 1))) {
+                requiresTenant = true;
+                break;
+            }
+        }
+        if (!requiresTenant) {
+            return;
+        }
+        String tenantId = meta.tenantId == null ? "" : meta.tenantId.trim();
+        if (tenantId.isBlank()) {
+            throw new IllegalArgumentException("探索 SQL 缺少租户上下文");
+        }
+        String rendered = maskNonTenantStrings(statement.toString(), tenantId);
+        if (!tenantEqualsPattern(tenantId).matcher(rendered).find()
+                && !tenantEqualsReversedPattern(tenantId).matcher(rendered).find()) {
+            throw new IllegalArgumentException("探索 SQL 涉及带 tenant_id 的表，必须包含 tenant_id = 当前租户 的过滤条件");
+        }
+    }
+
+    private String validateExplorationSql(String sql, PublishedMeta meta) {
+        try {
+            String checked = SqlGuard.validateForAsk(sql);
+            rejectBlockedTables(checked, meta);
+            validateTenantScope(checked, meta);
+            return checked;
+        } catch (IllegalArgumentException ex) {
+            metrics.increment("ask.sql.rejected");
+            throw ex;
+        }
+    }
+
+    private static Pattern tenantEqualsPattern(String tenantId) {
+        String column = "(?:(?:[a-z_][a-z0-9_]*)\\.)?tenant_id";
+        String value = "'?" + Pattern.quote(tenantId) + "'?";
+        return Pattern.compile(
+                "(?is)(?:cast\\s*\\(\\s*)?" + column
+                        + "\\s*(?:as\\s+[a-z0-9_]+\\s*\\))?\\s*=\\s*(?:cast\\s*\\(\\s*)?" + value
+        );
+    }
+
+    private static Pattern tenantEqualsReversedPattern(String tenantId) {
+        String column = "(?:(?:[a-z_][a-z0-9_]*)\\.)?tenant_id";
+        String value = "'?" + Pattern.quote(tenantId) + "'?";
+        return Pattern.compile(
+                "(?is)(?:cast\\s*\\(\\s*)?" + value
+                        + "\\s*\\)?\\s*=\\s*(?:cast\\s*\\(\\s*)?" + column + "\\b"
+        );
+    }
+
+    private static String maskNonTenantStrings(String sql, String tenantId) {
+        Matcher matcher = Pattern.compile("'(?:''|[^'])*'").matcher(sql);
+        StringBuffer out = new StringBuffer();
+        while (matcher.find()) {
+            String literal = matcher.group();
+            String content = literal.substring(1, literal.length() - 1).replace("''", "'");
+            String replacement = content.equals(tenantId) || content.matches("\\d+") ? literal : "''";
+            matcher.appendReplacement(out, Matcher.quoteReplacement(replacement));
+        }
+        matcher.appendTail(out);
+        return out.toString();
     }
 
     private void rejectBlockedTables(String sql, PublishedMeta meta) {
@@ -379,26 +554,15 @@ public class AskExploreService {
     }
 
     private PublishedMeta published() {
-        Map<String, Object> catalog = semantic.publishedCatalog(null);
+        String requestedVersion = AskQueryContext.version(null);
+        Map<String, Object> catalog = semantic.publishedCatalog(requestedVersion);
         @SuppressWarnings("unchecked")
         Map<String, Object> metadata = (Map<String, Object>) catalog.getOrDefault("metadata", Map.of());
         long datasourceId = AskQueryContext.datasource(number(catalog.get("defaultDatasourceId"), number(metadata.get("defaultDatasourceId"), 2)));
         String tenantId = AskQueryContext.tenant(String.valueOf(catalog.getOrDefault("defaultTenant", metadata.getOrDefault("defaultTenant", "100008"))));
         String version = String.valueOf(catalog.getOrDefault("semanticVersion", ""));
         Set<String> blocked = new LinkedHashSet<>();
-        Object blockedRaw = metadata.get("blockedTables");
-        if (blockedRaw instanceof List<?> list) {
-            for (Object item : list) {
-                if (item instanceof Map<?, ?> map) {
-                    String schema = String.valueOf(map.get("schema") == null ? "" : map.get("schema"));
-                    String name = String.valueOf(map.get("name") == null ? "" : map.get("name"));
-                    if (!name.isBlank()) {
-                        blocked.add((schema + "." + name).toLowerCase(Locale.ROOT));
-                        blocked.add(name.toLowerCase(Locale.ROOT));
-                    }
-                }
-            }
-        }
+        addBlocked(blocked, metadata.get("blockedTables"));
         Set<String> pii = new LinkedHashSet<>();
         Object piiRaw = metadata.get("piiColumns");
         if (piiRaw instanceof List<?> list) {
@@ -409,6 +573,22 @@ public class AskExploreService {
             }
         }
         return new PublishedMeta(version, datasourceId, tenantId, blocked, pii);
+    }
+
+    private static void addBlocked(Set<String> blocked, Object blockedRaw) {
+        if (!(blockedRaw instanceof List<?> list)) {
+            return;
+        }
+        for (Object item : list) {
+            if (item instanceof Map<?, ?> map) {
+                String schema = String.valueOf(map.get("schema") == null ? "" : map.get("schema"));
+                String name = String.valueOf(map.get("name") == null ? "" : map.get("name"));
+                if (!name.isBlank()) {
+                    blocked.add((schema + "." + name).toLowerCase(Locale.ROOT));
+                    blocked.add(name.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
     }
 
     private String extractSql(String content) {
@@ -629,6 +809,65 @@ public class AskExploreService {
     private static int scoreOf(Map<String, Object> hit) {
         Object score = hit.get("score");
         return score instanceof Number number ? number.intValue() : 0;
+    }
+
+    private void mergeRetrievedTables(Map<String, Map<String, Object>> merged, Map<String, Object> retrieved, PublishedMeta meta) {
+        for (Map<String, Object> table : castHits(retrieved.get("tables"))) {
+            String schemaName = String.valueOf(table.get("schema"));
+            String name = String.valueOf(table.get("name"));
+            if (meta.blocked(schemaName, name)) {
+                continue;
+            }
+            Map<String, Object> hit = tableHit(merged, schemaName, name, table.get("type"), table.get("comment"));
+            bump(hit, scoreOf(table), "检索索引");
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> matched = (List<Map<String, Object>>) hit.get("matchedColumns");
+            for (Map<String, Object> column : castHits(table.get("matchedColumns"))) {
+                boolean exists = matched.stream().anyMatch(item -> String.valueOf(item.get("name"))
+                        .equalsIgnoreCase(String.valueOf(column.get("name"))));
+                if (!exists && matched.size() < 8) {
+                    matched.add(column);
+                }
+            }
+            for (Object reason : table.get("reasons") instanceof List<?> list ? list : List.of()) {
+                bump(hit, scoreOf(hit), String.valueOf(reason));
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> castHits(Object raw) {
+        if (!(raw instanceof List<?> list)) {
+            return List.of();
+        }
+        List<Map<String, Object>> hits = new ArrayList<>();
+        for (Object item : list) {
+            if (item instanceof Map<?, ?> map) {
+                hits.add((Map<String, Object>) map);
+            }
+        }
+        return hits;
+    }
+
+    private static String firstTablePart(String sql, boolean schema) {
+        if (sql == null || sql.isBlank()) {
+            return null;
+        }
+        try {
+            Statement statement = CCJSqlParserUtil.parse(sql);
+            List<String> tables = new TablesNamesFinder().getTableList(statement);
+            if (tables.isEmpty()) {
+                return null;
+            }
+            String raw = tables.get(0).replace("\"", "");
+            int dot = raw.lastIndexOf('.');
+            if (schema) {
+                return dot > 0 ? raw.substring(0, dot) : null;
+            }
+            return dot > 0 ? raw.substring(dot + 1) : raw;
+        } catch (Exception ex) {
+            return null;
+        }
     }
 
     private static final Set<String> STOP_WORDS = Set.of(

@@ -1,5 +1,6 @@
 package com.reportstudio.ask;
 
+import org.springframework.context.annotation.Lazy;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -15,9 +16,11 @@ import java.util.UUID;
 @Service
 public class AskDocumentService {
     private final JdbcTemplate jdbc;
+    private final AskRetrieveService retrieve;
 
-    public AskDocumentService(JdbcTemplate jdbc) {
+    public AskDocumentService(JdbcTemplate jdbc, @Lazy AskRetrieveService retrieve) {
         this.jdbc = jdbc;
+        this.retrieve = retrieve;
     }
 
     public List<Map<String, Object>> list() {
@@ -68,11 +71,13 @@ public class AskDocumentService {
                 throw new IllegalArgumentException("文档不存在");
             }
         }
+        retrieve.refreshDocuments();
         return get(id);
     }
 
     public void delete(String id) {
         jdbc.update("DELETE FROM rs_ask_document WHERE id = ?", id);
+        retrieve.refreshDocuments();
     }
 
     public List<Map<String, Object>> search(String question) {
@@ -91,6 +96,9 @@ public class AskDocumentService {
         List<Map<String, Object>> hits = new ArrayList<>();
         for (Map<String, Object> doc : docs) {
             int score = score(doc, question, keys);
+            score = Math.max(score, (int) Math.round(AskRetrieveService.trigramSimilarity(
+                    question == null ? "" : question,
+                    doc.get("title") + " " + doc.get("tags") + " " + doc.get("content")) * 40));
             if (score <= 0) {
                 continue;
             }
@@ -136,6 +144,7 @@ public class AskDocumentService {
         answer.put("askedAt", Instant.now().toString());
         answer.put("matched", true);
         answer.put("certified", false);
+        answer.put("kind", AnswerKind.GENERAL.value());
         answer.put("fromDocuments", true);
         answer.put("semanticVersion", semanticVersion);
         answer.put("conclusion", text.toString().trim());

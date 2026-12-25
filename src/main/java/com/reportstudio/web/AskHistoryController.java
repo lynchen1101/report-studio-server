@@ -81,4 +81,9 @@ public class AskHistoryController {
     public Map<String, Object> runEval() {
         return eval.run();
     }
+
+    @PostMapping("/eval/run-async")
+    public Map<String, Object> runEvalAsync() {
+        return eval.runAsync();
+    }
 }

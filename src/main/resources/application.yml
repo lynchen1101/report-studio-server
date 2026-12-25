@@ -24,6 +24,13 @@ report-studio:
     llm-api-key: ${ASK_DATA_LLM_API_KEY:}
     llm-model: ${ASK_DATA_LLM_MODEL:deepseek-chat}
     agent-url: ${ASK_DATA_AGENT_URL:}
+    stream-timeout-ms: ${REPORT_STUDIO_ASK_STREAM_TIMEOUT_MS:300000}
+    stream-core-size: ${REPORT_STUDIO_ASK_STREAM_CORE_SIZE:2}
+    stream-max-size: ${REPORT_STUDIO_ASK_STREAM_MAX_SIZE:8}
+    stream-queue-capacity: ${REPORT_STUDIO_ASK_STREAM_QUEUE_CAPACITY:32}
+  outbound:
+    allowed-hosts: ${REPORT_STUDIO_OUTBOUND_ALLOWED_HOSTS:}
+    allow-private-hosts: ${REPORT_STUDIO_OUTBOUND_ALLOW_PRIVATE_HOSTS:false}
 
 sa-token:
   token-name: report-studio-token
@@ -41,3 +48,7 @@ sa-token:
     path: /
     http-only: true
     same-site: Lax
+
+logging:
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%X{requestId:-}] %logger{36} - %msg%n"

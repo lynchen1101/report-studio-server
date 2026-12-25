@@ -7,7 +7,12 @@ import com.reportstudio.ask.AskExploreService;
 import com.reportstudio.ask.AskQueryContext;
 import com.reportstudio.ask.LlmClient;
 import com.reportstudio.ask.LlmSettingsService;
+import com.reportstudio.observability.RequestContext;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.task.TaskRejectedException;
 import org.springframework.http.MediaType;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -22,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 @RestController
 @RequestMapping("/api/ask")
@@ -32,59 +38,63 @@ public class AskDataController {
     private final LlmClient llm;
     private final AskConversationService conversation;
     private final ObjectMapper mapper;
+    private final ThreadPoolTaskExecutor streamExecutor;
+    private final long streamTimeoutMs;
 
     public AskDataController(AskDataService askData, AskExploreService explore,
                              LlmSettingsService llmSettings, LlmClient llm, AskConversationService conversation,
-                             ObjectMapper mapper) {
+                             ObjectMapper mapper,
+                             @Qualifier("askStreamExecutor") ThreadPoolTaskExecutor streamExecutor,
+                             @Value("${report-studio.ask.stream-timeout-ms:300000}") long streamTimeoutMs) {
         this.askData = askData;
         this.explore = explore;
         this.llmSettings = llmSettings;
         this.llm = llm;
         this.conversation = conversation;
         this.mapper = mapper;
+        this.streamExecutor = streamExecutor;
+        this.streamTimeoutMs = streamTimeoutMs;
     }
 
     @GetMapping("/metadata/catalog")
     public Map<String, Object> metadataCatalog(@RequestParam(required = false) Long datasourceId,
-                                               @RequestParam(required = false) String tenantId) {
-        return withContext(datasourceId, tenantId, explore::catalog);
+                                               @RequestParam(required = false) String tenantId,
+                                               @RequestParam(required = false) String semanticVersion) {
+        return withContext(datasourceId, tenantId, semanticVersion, explore::catalog);
     }
 
     @GetMapping("/metadata/search")
     public Map<String, Object> metadataSearch(@RequestParam(required = false) String q,
                                               @RequestParam(required = false) Long datasourceId,
-                                              @RequestParam(required = false) String tenantId) {
-        return withContext(datasourceId, tenantId, () -> explore.search(q));
+                                              @RequestParam(required = false) String tenantId,
+                                              @RequestParam(required = false) String semanticVersion) {
+        return withContext(datasourceId, tenantId, semanticVersion, () -> explore.search(q));
     }
 
     @GetMapping("/metadata/tables")
     public Map<String, Object> metadataTables(@RequestParam String schema,
                                               @RequestParam(required = false) String q,
                                               @RequestParam(required = false) Long datasourceId,
-                                              @RequestParam(required = false) String tenantId) {
-        return withContext(datasourceId, tenantId, () -> explore.tables(schema, q));
+                                              @RequestParam(required = false) String tenantId,
+                                              @RequestParam(required = false) String semanticVersion) {
+        return withContext(datasourceId, tenantId, semanticVersion, () -> explore.tables(schema, q));
     }
 
     @GetMapping("/metadata/table")
     public Map<String, Object> metadataTable(@RequestParam String schema, @RequestParam String table,
                                              @RequestParam(required = false) Long datasourceId,
-                                             @RequestParam(required = false) String tenantId) {
-        return withContext(datasourceId, tenantId, () -> explore.table(schema, table));
+                                             @RequestParam(required = false) String tenantId,
+                                             @RequestParam(required = false) String semanticVersion) {
+        return withContext(datasourceId, tenantId, semanticVersion, () -> explore.table(schema, table));
     }
 
     @PostMapping("/sql")
     public Map<String, Object> previewSql(@RequestBody SqlRequest request) {
         Long datasourceId = request == null ? null : request.datasourceId();
         String tenantId = request == null ? null : request.tenantId();
-        return withContext(datasourceId, tenantId, () -> explore.preview(request == null ? null : request.sql()));
-    }
-
-    @PostMapping("/sql/execute")
-    public Map<String, Object> runSql(@RequestBody SqlRequest request) {
-        Long datasourceId = request == null ? null : request.datasourceId();
-        String tenantId = request == null ? null : request.tenantId();
-        return withContext(datasourceId, tenantId,
-                () -> explore.query(request == null ? null : request.sql(), request == null ? null : request.params()));
+        String semanticVersion = request == null ? null : request.semanticVersion();
+        return withContext(datasourceId, tenantId, semanticVersion,
+                () -> explore.preview(request == null ? null : request.sql()));
     }
 
     @GetMapping("/llm")
@@ -119,13 +129,24 @@ public class AskDataController {
 
     @PostMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter stream(@RequestBody AskRequest request) {
-        SseEmitter emitter = new SseEmitter(300_000L);
+        SseEmitter emitter = new SseEmitter(streamTimeoutMs);
         AskConversationService.AskTurn turn = toTurn(request);
+        String requestId = RequestContext.current();
         AtomicBoolean finished = new AtomicBoolean(false);
+        AtomicReference<Thread> worker = new AtomicReference<>();
+        Runnable interruptWorker = () -> {
+            Thread running = worker.get();
+            if (running != null) {
+                running.interrupt();
+            }
+        };
         emitter.onTimeout(() -> {
+            interruptWorker.run();
             if (finished.compareAndSet(false, true)) {
                 Map<String, Object> error = new LinkedHashMap<>();
                 error.put("message", "问数超时，请再试一次");
+                error.put("errorCode", "ASK_TIMEOUT");
+                error.put("retryable", true);
                 try {
                     send(emitter, "error", error);
                     emitter.complete();
@@ -134,8 +155,22 @@ public class AskDataController {
                 }
             }
         });
-        Thread worker = new Thread(() -> {
+        emitter.onCompletion(() -> {
+            if (finished.compareAndSet(false, true)) {
+                interruptWorker.run();
+            }
+        });
+        emitter.onError(ex -> {
+            finished.set(true);
+            interruptWorker.run();
+        });
+        Runnable task = () -> {
+            worker.set(Thread.currentThread());
+            RequestContext.set(requestId);
             try {
+                if (finished.get()) {
+                    return;
+                }
                 Map<String, Object> answer = conversation.answer(turn, stage -> send(emitter, "stage", stage));
                 if (finished.compareAndSet(false, true)) {
                     send(emitter, "result", answer);
@@ -147,22 +182,40 @@ public class AskDataController {
                 }
                 Map<String, Object> error = new LinkedHashMap<>();
                 error.put("message", ex.getMessage() == null ? "问数失败" : ex.getMessage());
+                error.put("errorCode", "ASK_FAILED");
+                error.put("retryable", false);
                 try {
                     send(emitter, "error", error);
                     emitter.complete();
                 } catch (Exception ignored) {
                     emitter.complete();
                 }
+            } finally {
+                worker.set(null);
+                RequestContext.clear();
             }
-        }, "ask-stream");
-        worker.setDaemon(true);
-        worker.start();
+        };
+        try {
+            streamExecutor.execute(task);
+        } catch (TaskRejectedException ex) {
+            finished.set(true);
+            Map<String, Object> error = new LinkedHashMap<>();
+            error.put("message", "当前问数请求较多，请稍后再试");
+            error.put("errorCode", "ASK_BUSY");
+            error.put("retryable", true);
+            try {
+                send(emitter, "error", error);
+                emitter.complete();
+            } catch (Exception ignored) {
+                emitter.complete();
+            }
+        }
         return emitter;
     }
 
     private static AskConversationService.AskTurn toTurn(AskRequest request) {
         if (request == null) {
-            return new AskConversationService.AskTurn(null, null, null, List.of(), null, null, null, null, null);
+            return new AskConversationService.AskTurn(null, null, null, List.of(), null, null, null, null, null, null);
         }
         return new AskConversationService.AskTurn(
                 request.question(),
@@ -173,12 +226,14 @@ public class AskDataController {
                 request.datasourceId(),
                 request.tenantId(),
                 request.confirmSql(),
-                request.sql()
+                request.sql(),
+                request.previewId()
         );
     }
 
-    private Map<String, Object> withContext(Long datasourceId, String tenantId, java.util.function.Supplier<Map<String, Object>> action) {
-        AskQueryContext.apply(datasourceId, tenantId);
+    private Map<String, Object> withContext(Long datasourceId, String tenantId, String semanticVersion,
+                                            java.util.function.Supplier<Map<String, Object>> action) {
+        AskQueryContext.apply(datasourceId, tenantId, semanticVersion);
         try {
             return action.get();
         } finally {
@@ -203,10 +258,12 @@ public class AskDataController {
             Long datasourceId,
             String tenantId,
             Boolean confirmSql,
-            String sql
+            String sql,
+            String previewId
     ) {
     }
 
-    public record SqlRequest(String sql, Map<String, String> params, Long datasourceId, String tenantId) {
+    public record SqlRequest(String sql, Map<String, String> params, Long datasourceId, String tenantId,
+                             String semanticVersion) {
     }
 }

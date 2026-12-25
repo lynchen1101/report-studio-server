@@ -1,6 +1,7 @@
 package com.reportstudio.ask;
 
 import com.reportstudio.crypto.PasswordCipher;
+import com.reportstudio.security.OutboundPolicy;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -11,17 +12,20 @@ import java.util.Map;
 public class LlmSettingsService {
     private final LlmSettingsStore store;
     private final PasswordCipher cipher;
+    private final OutboundPolicy outboundPolicy;
     private final String envBaseUrl;
     private final String envApiKey;
     private final String envModel;
 
     public LlmSettingsService(LlmSettingsStore store,
                               PasswordCipher cipher,
+                              OutboundPolicy outboundPolicy,
                               @Value("${report-studio.ask.llm-base-url:}") String envBaseUrl,
                               @Value("${report-studio.ask.llm-api-key:}") String envApiKey,
                               @Value("${report-studio.ask.llm-model:deepseek-chat}") String envModel) {
         this.store = store;
         this.cipher = cipher;
+        this.outboundPolicy = outboundPolicy;
         this.envBaseUrl = trim(envBaseUrl);
         this.envApiKey = trim(envApiKey);
         this.envModel = trim(envModel).isBlank() ? "deepseek-chat" : trim(envModel);
@@ -54,6 +58,7 @@ public class LlmSettingsService {
 
     public Map<String, Object> save(Map<String, Object> request) {
         String baseUrl = requireUrl(text(request.get("baseUrl")));
+        outboundPolicy.requireHttpUrlAllowed(baseUrl);
         String model = text(request.get("model"));
         if (model.isBlank()) {
             throw new IllegalArgumentException("模型名不能为空");
@@ -78,8 +83,13 @@ public class LlmSettingsService {
         String baseUrl = text(request.get("baseUrl"));
         String model = text(request.get("model"));
         String apiKey = text(request.get("apiKey"));
+        String resolvedBase = current.baseUrl();
+        if (!baseUrl.isBlank()) {
+            resolvedBase = requireUrl(baseUrl);
+            outboundPolicy.requireHttpUrlAllowed(resolvedBase);
+        }
         return new LlmSettings(
-                baseUrl.isBlank() ? current.baseUrl() : requireUrl(baseUrl),
+                resolvedBase,
                 apiKey.isBlank() ? current.apiKey() : apiKey,
                 model.isBlank() ? current.model() : model,
                 current.saved());

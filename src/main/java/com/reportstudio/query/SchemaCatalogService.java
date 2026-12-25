@@ -113,6 +113,20 @@ public class SchemaCatalogService {
         }
     }
 
+    public List<Map<String, Object>> listColumns(long datasourceId) {
+        Datasource source = required(datasourceId);
+        try (Connection connection = open(source)) {
+            String dialect = dialect(source.jdbcUrl());
+            return switch (dialect) {
+                case "postgres" -> postgresListColumns(connection);
+                case "mysql" -> mysqlListColumns(connection);
+                default -> genericListColumns(connection);
+            };
+        } catch (SQLException ex) {
+            throw new IllegalArgumentException("读取字段清单失败：" + ex.getMessage());
+        }
+    }
+
     private List<Map<String, Object>> postgresSchemas(Connection connection) throws SQLException {
         String sql = """
                 select n.nspname as name,
@@ -623,6 +637,37 @@ public class SchemaCatalogService {
         }
     }
 
+    private List<Map<String, Object>> postgresListColumns(Connection connection) throws SQLException {
+        String sql = """
+                select n.nspname as schema_name,
+                       c.relname as table_name,
+                       a.attname as column_name,
+                       col_description(a.attrelid, a.attnum) as column_comment,
+                       obj_description(c.oid, 'pg_class') as table_comment,
+                       case c.relkind
+                         when 'v' then 'VIEW'
+                         when 'm' then 'MATERIALIZED VIEW'
+                         when 'p' then 'PARTITIONED TABLE'
+                         else 'TABLE'
+                       end as type
+                from pg_attribute a
+                join pg_class c on c.oid = a.attrelid
+                join pg_namespace n on n.oid = c.relnamespace
+                where n.nspname not in ('pg_catalog', 'information_schema')
+                  and n.nspname not like 'pg_toast%'
+                  and n.nspname not like 'pg_temp%'
+                  and c.relkind in ('r','p','v','m')
+                  and a.attnum > 0
+                  and not a.attisdropped
+                order by n.nspname, c.relname, a.attnum
+                limit 30000
+                """;
+        try (PreparedStatement statement = connection.prepareStatement(sql);
+             ResultSet rs = statement.executeQuery()) {
+            return columnHits(rs);
+        }
+    }
+
     private List<Map<String, Object>> mysqlSearchColumns(Connection connection, String keyword) throws SQLException {
         String sql = """
                 select c.table_schema as schema_name,
@@ -646,6 +691,27 @@ public class SchemaCatalogService {
             try (ResultSet rs = statement.executeQuery()) {
                 return columnHits(rs);
             }
+        }
+    }
+
+    private List<Map<String, Object>> mysqlListColumns(Connection connection) throws SQLException {
+        String sql = """
+                select c.table_schema as schema_name,
+                       c.table_name as table_name,
+                       c.column_name as column_name,
+                       c.column_comment as column_comment,
+                       t.table_comment as table_comment,
+                       case t.table_type when 'VIEW' then 'VIEW' else 'TABLE' end as type
+                from information_schema.columns c
+                join information_schema.tables t
+                  on t.table_schema = c.table_schema and t.table_name = c.table_name
+                where c.table_schema not in ('mysql', 'information_schema', 'performance_schema', 'sys')
+                order by c.table_schema, c.table_name, c.ordinal_position
+                limit 30000
+                """;
+        try (PreparedStatement statement = connection.prepareStatement(sql);
+             ResultSet rs = statement.executeQuery()) {
+            return columnHits(rs);
         }
     }
 
@@ -674,6 +740,33 @@ public class SchemaCatalogService {
                         item.put("table", columns.getString("TABLE_NAME"));
                         item.put("column", column);
                         item.put("comment", comment);
+                        item.put("tableComment", null);
+                        item.put("type", "TABLE");
+                        hits.add(item);
+                    }
+                }
+            }
+        }
+        return hits;
+    }
+
+    private List<Map<String, Object>> genericListColumns(Connection connection) throws SQLException {
+        List<Map<String, Object>> hits = new ArrayList<>();
+        DatabaseMetaData meta = connection.getMetaData();
+        String dialect = dialect(meta.getURL());
+        try (ResultSet schemas = meta.getSchemas()) {
+            while (schemas.next() && hits.size() < 30000) {
+                String schema = schemas.getString("TABLE_SCHEM");
+                if (!usableSchema(schema, dialect)) {
+                    continue;
+                }
+                try (ResultSet columns = meta.getColumns(connection.getCatalog(), schema, "%", "%")) {
+                    while (columns.next() && hits.size() < 30000) {
+                        Map<String, Object> item = new LinkedHashMap<>();
+                        item.put("schema", schema);
+                        item.put("table", columns.getString("TABLE_NAME"));
+                        item.put("column", columns.getString("COLUMN_NAME"));
+                        item.put("comment", blankToNull(columns.getString("REMARKS")));
                         item.put("tableComment", null);
                         item.put("type", "TABLE");
                         hits.add(item);

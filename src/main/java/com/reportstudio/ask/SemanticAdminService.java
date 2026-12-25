@@ -595,7 +595,7 @@ public class SemanticAdminService {
             }
             question = metric.examples().get(0).question();
         }
-        AskQueryContext.apply(number(request.get("datasourceId")), text(request.get("tenantId")));
+        AskQueryContext.apply(number(request.get("datasourceId")), text(request.get("tenantId")), version);
         try {
             return askData.compilePublished(question, metricId.isBlank() ? null : metricId, version);
         } finally {
@@ -615,7 +615,7 @@ public class SemanticAdminService {
             }
             question = metric.examples().get(0).question();
         }
-        AskQueryContext.apply(number(request.get("datasourceId")), text(request.get("tenantId")));
+        AskQueryContext.apply(number(request.get("datasourceId")), text(request.get("tenantId")), version);
         try {
             return askData.queryPublished(question, metricId.isBlank() ? null : metricId, version);
         } finally {

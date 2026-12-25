@@ -1,7 +1,12 @@
 package com.reportstudio.ask;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
+
+import com.reportstudio.observability.AskMetrics;
+import com.reportstudio.observability.RequestContext;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -14,22 +19,27 @@ import java.util.function.Consumer;
 
 @Service
 public class AskConversationService {
+    private static final Logger LOG = LoggerFactory.getLogger(AskConversationService.class);
+
     private final AskDataService askData;
     private final AskExploreService explore;
     private final AskAgentClient agent;
     private final AskHistoryService history;
     private final AskDocumentService documents;
+    private final AskMetrics metrics;
 
     public AskConversationService(AskDataService askData,
                                   @Lazy AskExploreService explore,
                                   AskAgentClient agent,
                                   AskHistoryService history,
-                                  AskDocumentService documents) {
+                                  AskDocumentService documents,
+                                  AskMetrics metrics) {
         this.askData = askData;
         this.explore = explore;
         this.agent = agent;
         this.history = history;
         this.documents = documents;
+        this.metrics = metrics;
     }
 
     public Map<String, Object> answer(AskTurn turn) {
@@ -41,68 +51,116 @@ public class AskConversationService {
         if (turn == null || turn.question() == null || turn.question().isBlank()) {
             throw new IllegalArgumentException("请输入业务问题");
         }
-        AskQueryContext.apply(turn.datasourceId(), turn.tenantId());
+        long started = System.nanoTime();
+        metrics.increment("ask.requests");
+        AskQueryContext.apply(turn.datasourceId(), turn.tenantId(), turn.semanticVersion());
         try {
             return answerInContext(turn, stages);
         } finally {
             AskQueryContext.clear();
+            metrics.recordDuration("ask.duration", (System.nanoTime() - started) / 1_000_000L);
         }
     }
 
     private Map<String, Object> answerInContext(AskTurn turn, Consumer<Map<String, String>> stages) {
+        stages.accept(stage("connect", "正在锁定数据源、租户和语义版本"));
         if (Boolean.TRUE.equals(turn.confirmSql()) && turn.sql() != null && !turn.sql().isBlank()) {
-            stages.accept(stage("query", "正在执行已确认的探索 SQL"));
+            stages.accept(stage("execute", "正在执行已确认的探索 SQL"));
             Prepared prepared = prepare(turn);
-            Map<String, Object> confirmed = explore.confirm(prepared.originalQuestion(), turn.sql(), prepared.semanticVersion());
+            Map<String, Object> confirmed = explore.confirm(
+                    prepared.originalQuestion(),
+                    turn.sql(),
+                    prepared.semanticVersion(),
+                    turn.previewId()
+            );
             documents.attach(confirmed, prepared.originalQuestion());
             confirmed.put("conversationId", prepared.conversationId());
             confirmed.put("resolvedQuestion", prepared.question());
+            stages.accept(stage("reuse", "正在保存本次问数结果"));
             return persist(turn, prepared, confirmed);
         }
-        stages.accept(stage("match", "正在匹配已发布口径"));
+        stages.accept(stage("understand", "正在召回已发布口径和文档知识"));
         Prepared prepared = prepare(turn);
         if (prepared.clarification() != null) {
-            stages.accept(stage("clarify", "需要先确认查询对象"));
+            stages.accept(stage("review", "需要先确认查询对象"));
+            stages.accept(stage("reuse", "正在保存本次问数结果"));
             return persist(turn, prepared, prepared.clarification());
         }
         if (prepared.selectedMetricId() == null) {
             Map<String, Object> documented = documents.answerIfMatched(prepared.originalQuestion(), prepared.semanticVersion());
             if (documented != null) {
-                stages.accept(stage("docs", "正在检索文档知识"));
+                stages.accept(stage("understand", "正在检索文档知识"));
                 documented.put("conversationId", prepared.conversationId());
                 documented.put("resolvedQuestion", prepared.question());
+                stages.accept(stage("reuse", "正在保存本次问数结果"));
                 return persist(turn, prepared, documented);
             }
         }
-        stages.accept(stage("link", "正在检索元数据和字段"));
+        stages.accept(stage("understand", "正在检索元数据和字段"));
+        stages.accept(stage("plan", "正在规划认证查询或探索查询"));
         Map<String, Object> answer;
-        if (agent.enabled() && useAgent(prepared)) {
+        if (agent.enabled()) {
+            metrics.increment("ask.agent.calls");
             try {
-                stages.accept(stage("query", "正在查询"));
+                stages.accept(stage("execute", "正在按规划执行查询"));
                 answer = agent.ask(prepared);
-            } catch (RuntimeException ignored) {
-                stages.accept(stage("query", "正在按已发布语义查询"));
-                answer = javaAsk(prepared);
+            } catch (AskAgentClient.AgentCallException ex) {
+                metrics.increment("ask.agent.fallback");
+                if (!ex.errorCode().isBlank()) {
+                    metrics.increment("ask.agent.error." + ex.errorCode());
+                }
+                LOG.warn("问数 Agent 调用失败，回退到 Java 语义查询：status={}, errorCode={}, retryable={}, requestId={}, message={}",
+                        ex.status(), ex.errorCode(), ex.retryable(), ex.requestId(), ex.getMessage());
+                stages.accept(stage("execute", "规划层暂不可用，正在回退到语义查询"));
+                Prepared fallback = prepare(turn, true);
+                prepared = fallback;
+                answer = fallback.clarification() != null ? fallback.clarification() : javaAsk(fallback);
+            } catch (RuntimeException ex) {
+                metrics.increment("ask.agent.fallback");
+                metrics.increment("ask.agent.error.UNKNOWN");
+                LOG.warn("问数 Agent 调用异常，回退到 Java 语义查询：{}", ex.getMessage(), ex);
+                stages.accept(stage("execute", "规划层暂不可用，正在回退到语义查询"));
+                Prepared fallback = prepare(turn, true);
+                prepared = fallback;
+                answer = fallback.clarification() != null ? fallback.clarification() : javaAsk(fallback);
             }
         } else {
-            stages.accept(stage("query", useAgent(prepared) ? "正在查询" : "正在按元数据探索查询"));
+            metrics.increment("ask.java.calls");
+            stages.accept(stage("execute", prepared.selectedTable() == null ? "正在按已发布语义查询" : "正在按元数据探索查询"));
             answer = javaAsk(prepared);
         }
         answer = recoverUnmatched(prepared, answer, stages);
         answer = coerceSqlConfirm(prepared, answer);
-        if (Boolean.TRUE.equals(answer.get("needsSqlConfirm"))) {
-            stages.accept(stage("confirm", "请确认探索 SQL 后再执行"));
+        answer = adaptClarifications(answer);
+        if (Boolean.TRUE.equals(answer.get("needsSqlConfirm")) || Boolean.TRUE.equals(answer.get("needsClarification"))) {
+            stages.accept(stage("review", Boolean.TRUE.equals(answer.get("needsSqlConfirm"))
+                    ? "请确认探索 SQL 后再执行"
+                    : "需要确认统计对象和口径"));
         }
         documents.attach(answer, prepared.originalQuestion());
+        if (answer.get("sqlExamples") == null) {
+            List<Map<String, Object>> examples = explore.recalledExamples(prepared.originalQuestion());
+            if (!examples.isEmpty()) {
+                answer.put("sqlExamples", examples);
+            }
+        }
         answer.put("conversationId", prepared.conversationId());
         answer.put("resolvedQuestion", prepared.question());
         if (prepared.selectedTable() != null) {
             answer.put("selectedTable", prepared.selectedTable());
         }
+        stages.accept(stage("reuse", "正在保存本次问数结果"));
         return persist(turn, prepared, answer);
     }
 
     private Map<String, Object> persist(AskTurn turn, Prepared prepared, Map<String, Object> answer) {
+        if (answer.get("kind") == null) {
+            answer.put("kind", inferKind(answer));
+        }
+        String requestId = RequestContext.current();
+        if (requestId != null && !requestId.isBlank()) {
+            answer.put("requestId", requestId);
+        }
         String userText = prepared.originalQuestion();
         if (Boolean.TRUE.equals(turn.confirmSql())) {
             userText = "确认执行探索 SQL";
@@ -116,12 +174,37 @@ public class AskConversationService {
         }
     }
 
+    static String inferKind(Map<String, Object> answer) {
+        if (answer == null) {
+            return AnswerKind.UNRESOLVED.value();
+        }
+        if (Boolean.TRUE.equals(answer.get("needsSqlConfirm"))) {
+            return AnswerKind.EXPLORATORY.value();
+        }
+        if (Boolean.TRUE.equals(answer.get("needsClarification"))) {
+            return AnswerKind.CLARIFICATION.value();
+        }
+        if (Boolean.TRUE.equals(answer.get("fromDocuments"))) {
+            return AnswerKind.GENERAL.value();
+        }
+        if (Boolean.TRUE.equals(answer.get("certified"))) {
+            return AnswerKind.CERTIFIED.value();
+        }
+        if (Boolean.TRUE.equals(answer.get("matched"))) {
+            return AnswerKind.EXPLORATORY.value();
+        }
+        if (Boolean.TRUE.equals(answer.get("needsExploration"))) {
+            return AnswerKind.UNRESOLVED.value();
+        }
+        return AnswerKind.GENERAL.value();
+    }
+
     private Map<String, Object> recoverUnmatched(Prepared prepared, Map<String, Object> answer,
                                                  Consumer<Map<String, String>> stages) {
-        if (!needsMoreExploration(answer)) {
+        if (!needsMoreExploration(answer, explore.canExplore())) {
             return answer;
         }
-        stages.accept(stage("explore", "正在按元数据探索查询"));
+        stages.accept(stage("execute", "正在按元数据探索查询"));
         try {
             Map<String, Object> explored = prepared.selectedTable() == null
                     ? explore.answer(prepared.originalQuestion(), prepared.semanticVersion())
@@ -137,7 +220,7 @@ public class AskConversationService {
         } catch (RuntimeException ignored) {
             // 探索查询失败时改为引导确认，避免把未命中口径当成最终回答。
         }
-        stages.accept(stage("clarify", "需要确认统计对象和口径"));
+        stages.accept(stage("review", "需要确认统计对象和口径"));
         if (prepared.selectedTable() != null) {
             return explore.guide(
                     prepared.originalQuestion(),
@@ -175,6 +258,10 @@ public class AskConversationService {
     }
 
     static boolean needsMoreExploration(Map<String, Object> answer) {
+        return needsMoreExploration(answer, false);
+    }
+
+    static boolean needsMoreExploration(Map<String, Object> answer, boolean serverCanExplore) {
         if (answer == null || Boolean.TRUE.equals(answer.get("needsClarification"))) {
             return false;
         }
@@ -182,6 +269,16 @@ public class AskConversationService {
             return false;
         }
         if (Boolean.TRUE.equals(answer.get("fromDocuments"))) {
+            return false;
+        }
+        String kind = answer.get("kind") == null ? "" : String.valueOf(answer.get("kind")).trim();
+        if (!kind.isEmpty()) {
+            if ("unresolved".equals(kind)) {
+                return true;
+            }
+            if ("not_found".equals(kind)) {
+                return !Boolean.TRUE.equals(answer.get("explorationAvailable")) && serverCanExplore;
+            }
             return false;
         }
         if (Boolean.TRUE.equals(answer.get("matched")) && answer.get("sql") != null
@@ -197,11 +294,63 @@ public class AskConversationService {
                 || text.contains("未命中已发布指标");
     }
 
+    static Map<String, Object> adaptClarifications(Map<String, Object> answer) {
+        if (answer == null || !"clarification".equals(String.valueOf(answer.get("kind")))) {
+            return answer;
+        }
+        if (answer.get("clarifications") instanceof List<?> existing && !existing.isEmpty()) {
+            return answer;
+        }
+        if (!(answer.get("candidates") instanceof List<?> candidates)) {
+            return answer;
+        }
+        List<Map<String, Object>> options = new ArrayList<>();
+        for (Object item : candidates) {
+            if (!(item instanceof Map<?, ?> candidate)) {
+                continue;
+            }
+            String schema = text(candidate.get("schema"));
+            String name = text(candidate.get("name"));
+            if (schema.isBlank() || name.isBlank()) {
+                continue;
+            }
+            Map<String, Object> option = new LinkedHashMap<>();
+            option.put("type", "table");
+            option.put("id", schema + "." + name);
+            option.put("schema", schema);
+            option.put("name", name);
+            option.put("title", schema + "." + name);
+            String subtitle = tableSubtitle(candidate);
+            if (!subtitle.isBlank()) {
+                option.put("subtitle", subtitle);
+            }
+            options.add(option);
+            if (options.size() >= 4) {
+                break;
+            }
+        }
+        if (!options.isEmpty()) {
+            answer.put("clarifications", options);
+        }
+        return answer;
+    }
+
+    private static String text(Object value) {
+        return value == null ? "" : String.valueOf(value).trim();
+    }
+
     Prepared prepare(AskTurn turn) {
+        return prepare(turn, !agent.enabled());
+    }
+
+    Prepared prepare(AskTurn turn, boolean legacyHeuristics) {
         String conversationId = turn.conversationId() == null || turn.conversationId().isBlank()
                 ? UUID.randomUUID().toString().replace("-", "").substring(0, 16)
                 : turn.conversationId().trim();
         String original = turn.question().trim();
+        // Keep follow-up enrichment for both the Agent and the Java fallback paths.
+        // The Agent owns clarification decisions; legacy pre-clarification remains
+        // only for the server-side planner.
         String rewritten = rewrite(original, turn.history());
         SemanticCatalog catalog = askData.lockedCatalog(turn.semanticVersion());
         String selectedMetric = null;
@@ -219,11 +368,13 @@ public class AskConversationService {
                 rewritten = rewritten + "。" + timePhrase(turn.clarification().id());
             }
         }
-        if (selectedMetric == null && selectedTable == null && !isCapabilityQuestion(original) && !isFollowUp(original, turn.history())) {
-            Map<String, Object> clarification = detectClarification(original, rewritten, catalog, conversationId);
-            if (clarification != null) {
-                return new Prepared(conversationId, original, rewritten, turn.semanticVersion(), turn.history(),
-                        null, null, clarification, turn.datasourceId(), turn.tenantId());
+        if (legacyHeuristics) {
+            if (selectedMetric == null && selectedTable == null && !isCapabilityQuestion(original) && !isFollowUp(original, turn.history())) {
+                Map<String, Object> clarification = detectClarification(original, rewritten, catalog, conversationId);
+                if (clarification != null) {
+                    return new Prepared(conversationId, original, rewritten, turn.semanticVersion(), turn.history(),
+                            null, null, clarification, turn.datasourceId(), turn.tenantId());
+                }
             }
         }
         if (selectedMetric == null && selectedTable == null && isFollowUp(original, turn.history())) {
@@ -237,25 +388,6 @@ public class AskConversationService {
         }
         return new Prepared(conversationId, original, rewritten, turn.semanticVersion(), turn.history(),
                 selectedMetric, selectedTable, null, turn.datasourceId(), turn.tenantId());
-    }
-
-    private boolean useAgent(Prepared prepared) {
-        if (prepared.selectedTable() != null) {
-            return false;
-        }
-        if (prepared.selectedMetricId() != null || isCapabilityQuestion(prepared.originalQuestion())) {
-            return true;
-        }
-        if (isFollowUp(prepared.originalQuestion(), prepared.history())) {
-            AskHistoryItem last = lastAssistant(prepared.history());
-            return last != null && last.metricId() != null && !last.metricId().isBlank();
-        }
-        SemanticCatalog catalog = askData.lockedCatalog(prepared.semanticVersion());
-        int best = 0;
-        for (SemanticCatalog.Metric metric : catalog.metrics()) {
-            best = Math.max(best, catalog.score(metric, prepared.question()));
-        }
-        return best >= 40;
     }
 
     private Map<String, Object> javaAsk(Prepared prepared) {
@@ -378,17 +510,25 @@ public class AskConversationService {
         return options.size() >= 2 ? options : List.of();
     }
 
-    private static String tableSubtitle(Map<String, Object> table) {
+    private static String tableSubtitle(Map<?, ?> table) {
         String comment = table.get("comment") == null ? "" : String.valueOf(table.get("comment"));
-        @SuppressWarnings("unchecked")
-        List<Map<String, Object>> columns = (List<Map<String, Object>>) table.getOrDefault("matchedColumns", List.of());
-        if (!columns.isEmpty()) {
-            String fields = columns.stream()
-                    .limit(3)
-                    .map(item -> String.valueOf(item.get("name")))
-                    .reduce((a, b) -> a + "、" + b)
-                    .orElse("");
-            return (comment.isBlank() ? "匹配字段 " : comment + " · ") + fields;
+        Object matchedRaw = table.get("matchedColumns");
+        if (matchedRaw instanceof List<?> columns && !columns.isEmpty()) {
+            List<String> fields = new ArrayList<>();
+            for (Object item : columns) {
+                if (item instanceof Map<?, ?> column && column.get("name") != null) {
+                    String name = String.valueOf(column.get("name")).trim();
+                    if (!name.isBlank()) {
+                        fields.add(name);
+                    }
+                }
+                if (fields.size() >= 3) {
+                    break;
+                }
+            }
+            if (!fields.isEmpty()) {
+                return (comment.isBlank() ? "匹配字段 " : comment + " · ") + String.join("、", fields);
+            }
         }
         return comment.isBlank() ? "表名或注释匹配" : comment;
     }
@@ -506,6 +646,7 @@ public class AskConversationService {
         answer.put("askedAt", Instant.now().toString());
         answer.put("matched", false);
         answer.put("certified", false);
+        answer.put("kind", AnswerKind.CLARIFICATION.value());
         answer.put("needsClarification", true);
         answer.put("conversationId", conversationId);
         answer.put("semanticVersion", version);
@@ -579,7 +720,8 @@ public class AskConversationService {
             Long datasourceId,
             String tenantId,
             Boolean confirmSql,
-            String sql
+            String sql,
+            String previewId
     ) {
     }
 
