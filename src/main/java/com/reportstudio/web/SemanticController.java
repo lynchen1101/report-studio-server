@@ -133,8 +133,9 @@ public class SemanticController {
     }
 
     @GetMapping("/published")
-    public Map<String, Object> published(@RequestParam(required = false) String version) {
-        return semantic.publishedCatalog(version);
+    public Map<String, Object> published(@RequestParam(required = false) String version,
+                                         @RequestParam(defaultValue = "false") boolean compact) {
+        return compact ? semantic.publishedCatalogForAgent(version) : semantic.publishedCatalog(version);
     }
 
     @GetMapping("/published/metrics/{id}")

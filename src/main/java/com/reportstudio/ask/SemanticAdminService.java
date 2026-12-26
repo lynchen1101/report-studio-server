@@ -575,6 +575,27 @@ public class SemanticAdminService {
         return out;
     }
 
+    public Map<String, Object> publishedCatalogForAgent(String version) {
+        return compactCatalogForAgent(publishedCatalog(version));
+    }
+
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> compactCatalogForAgent(Map<String, Object> catalog) {
+        Map<String, Object> out = new LinkedHashMap<>(catalog);
+        Object metadataRaw = out.get("metadata");
+        if (metadataRaw instanceof Map<?, ?> metadata) {
+            Map<String, Object> compactMetadata = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> entry : metadata.entrySet()) {
+                if ("blockedTables".equals(String.valueOf(entry.getKey()))) {
+                    continue;
+                }
+                compactMetadata.put(String.valueOf(entry.getKey()), entry.getValue());
+            }
+            out.put("metadata", compactMetadata);
+        }
+        return out;
+    }
+
     public Map<String, Object> publishedMetric(String id, String version) {
         SemanticCatalog view = catalogFor(version);
         SemanticCatalog.Metric metric = view.require(id);
