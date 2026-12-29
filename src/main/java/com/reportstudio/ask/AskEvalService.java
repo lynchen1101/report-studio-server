@@ -6,6 +6,7 @@ import com.reportstudio.observability.RequestContext;
 import com.reportstudio.sql.SqlGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -15,7 +16,9 @@ import org.springframework.stereotype.Service;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 
 @Service
@@ -26,21 +29,28 @@ public class AskEvalService {
     private final ObjectMapper mapper;
     private final AskDataService askData;
     private final AskAgentClient agent;
+    private final AskAgent javaAgent;
+    private final String defaultEngine;
     private final ThreadPoolTaskExecutor evalExecutor;
 
     public AskEvalService(JdbcTemplate jdbc, ObjectMapper mapper, AskDataService askData, AskAgentClient agent,
+                          AskAgent javaAgent,
+                          @Value("${report-studio.ask.engine:python}") String defaultEngine,
                           @Qualifier("askEvalExecutor") ThreadPoolTaskExecutor evalExecutor) {
         this.jdbc = jdbc;
         this.mapper = mapper;
         this.askData = askData;
         this.agent = agent;
+        this.javaAgent = javaAgent;
+        this.defaultEngine = normalizeConfiguredEngine(defaultEngine);
         this.evalExecutor = evalExecutor;
     }
 
     public List<Map<String, Object>> listCases() {
         seedIfEmpty();
+        seedKindCasesIfMissing();
         return jdbc.query("""
-                SELECT id, question, expect_metric_id, enabled
+                SELECT id, question, expect_metric_id, expect_kind, enabled
                 FROM rs_ask_eval_case
                 ORDER BY id
                 """, (rs, index) -> {
@@ -48,6 +58,7 @@ public class AskEvalService {
             row.put("id", rs.getString("id"));
             row.put("question", rs.getString("question"));
             row.put("expectMetricId", rs.getString("expect_metric_id"));
+            row.put("expectKind", rs.getString("expect_kind"));
             row.put("enabled", rs.getBoolean("enabled"));
             return row;
         });
@@ -92,13 +103,19 @@ public class AskEvalService {
     }
 
     public Map<String, Object> run() {
+        return run(null);
+    }
+
+    public Map<String, Object> run(String requestedEngine) {
+        String engine = normalizeEngine(requestedEngine, defaultEngine);
         List<Map<String, Object>> cases = enabledCases();
         String runId = createRun(cases);
-        List<Map<String, Object>> details = evaluateCases(cases);
+        List<Map<String, Object>> details = evaluateCases(cases, engine);
         int passed = passedCount(details);
         finishRun(runId, cases.size(), passed, details);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("id", runId);
+        result.put("engine", engine);
         result.put("total", cases.size());
         result.put("passed", passed);
         result.put("cases", details);
@@ -106,6 +123,11 @@ public class AskEvalService {
     }
 
     public Map<String, Object> runAsync() {
+        return runAsync(null);
+    }
+
+    public Map<String, Object> runAsync(String requestedEngine) {
+        String engine = normalizeEngine(requestedEngine, defaultEngine);
         List<Map<String, Object>> cases = enabledCases();
         String runId = createRun(cases);
         String requestId = RequestContext.current();
@@ -113,7 +135,7 @@ public class AskEvalService {
             evalExecutor.execute(() -> {
                 RequestContext.set(requestId);
                 try {
-                    List<Map<String, Object>> details = evaluateCases(cases);
+                    List<Map<String, Object>> details = evaluateCases(cases, engine);
                     finishRun(runId, cases.size(), passedCount(details), details);
                 } catch (RuntimeException ex) {
                     LOG.error("评测任务执行失败 runId={}", runId, ex);
@@ -133,9 +155,84 @@ public class AskEvalService {
         }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("id", runId);
+        result.put("engine", engine);
         result.put("total", cases.size());
         result.put("passed", 0);
         result.put("running", true);
+        return result;
+    }
+
+    /**
+     * 离线对比两个引擎：同一批启用用例、同一模型与会话上下文，返回逐用例结果与通过/终态/SQL 一致率。
+     * 不写 rs_ask_eval_run，避免把两组结果混成一条无法解释的历史记录。
+     */
+    public Map<String, Object> compare(String requestedEngineA, String requestedEngineB) {
+        String engineA = normalizeEngine(requestedEngineA, defaultEngine);
+        String engineB = normalizeEngine(requestedEngineB, defaultEngine);
+        if (engineA.equals(engineB)) {
+            throw new IllegalArgumentException("对比的两个引擎不能相同");
+        }
+        return compareCases(enabledCases(), engineA, engineB);
+    }
+
+    Map<String, Object> compareCases(List<Map<String, Object>> cases, String engineA, String engineB) {
+        List<Map<String, Object>> details = new ArrayList<>();
+        int passedA = 0;
+        int passedB = 0;
+        int bothPassed = 0;
+        int sameKind = 0;
+        int sameMetric = 0;
+        int sameSql = 0;
+        for (Map<String, Object> item : cases) {
+            Map<String, Object> left = evaluate(item, engineA);
+            Map<String, Object> right = evaluate(item, engineB);
+            boolean passA = Boolean.TRUE.equals(left.get("passed"));
+            boolean passB = Boolean.TRUE.equals(right.get("passed"));
+            if (passA) {
+                passedA++;
+            }
+            if (passB) {
+                passedB++;
+            }
+            if (passA && passB) {
+                bothPassed++;
+            }
+            boolean kindSame = Objects.equals(left.get("kind"), right.get("kind"));
+            boolean metricSame = Objects.equals(left.get("metricId"), right.get("metricId"));
+            boolean sqlSame = Objects.equals(normalizeSql(left.get("sql")), normalizeSql(right.get("sql")));
+            if (kindSame) {
+                sameKind++;
+            }
+            if (metricSame) {
+                sameMetric++;
+            }
+            if (sqlSame) {
+                sameSql++;
+            }
+            Map<String, Object> detail = new LinkedHashMap<>();
+            detail.put("id", item.get("id"));
+            detail.put("question", item.get("question"));
+            detail.put("expectMetricId", item.get("expectMetricId"));
+            detail.put("sameKind", kindSame);
+            detail.put("sameMetricId", metricSame);
+            detail.put("sameSql", sqlSame);
+            detail.put(engineA, left);
+            detail.put(engineB, right);
+            details.add(detail);
+        }
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("engineA", engineA);
+        summary.put("engineB", engineB);
+        summary.put("total", cases.size());
+        summary.put("passedA", passedA);
+        summary.put("passedB", passedB);
+        summary.put("bothPassed", bothPassed);
+        summary.put("sameKind", sameKind);
+        summary.put("sameMetricId", sameMetric);
+        summary.put("sameSql", sameSql);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("summary", summary);
+        result.put("cases", details);
         return result;
     }
 
@@ -151,10 +248,10 @@ public class AskEvalService {
         return runId;
     }
 
-    private List<Map<String, Object>> evaluateCases(List<Map<String, Object>> cases) {
+    private List<Map<String, Object>> evaluateCases(List<Map<String, Object>> cases, String engine) {
         List<Map<String, Object>> details = new ArrayList<>();
         for (Map<String, Object> item : cases) {
-            details.add(evaluate(item));
+            details.add(evaluate(item, engine));
         }
         return details;
     }
@@ -190,41 +287,56 @@ public class AskEvalService {
         return ex.getMessage() == null || ex.getMessage().isBlank() ? ex.getClass().getSimpleName() : ex.getMessage();
     }
 
-    private Map<String, Object> evaluate(Map<String, Object> item) {
+    private Map<String, Object> evaluate(Map<String, Object> item, String requestedEngine) {
         Map<String, Object> detail = new LinkedHashMap<>();
         detail.put("id", item.get("id"));
         detail.put("question", item.get("question"));
         detail.put("expectMetricId", item.get("expectMetricId"));
         try {
             String question = String.valueOf(item.get("question"));
+            String engine = normalizeEngine(requestedEngine, defaultEngine);
+            detail.put("engine", engine);
             Map<String, Object> answer;
             String runtime;
-            if (agent.enabled()) {
+            if ("java".equals(engine)) {
                 try {
-                    answer = agent.ask(question, null);
-                    runtime = "deep-agents";
-                } catch (AskAgentClient.AgentCallException ex) {
-                    detail.put("agentErrorCode", ex.errorCode());
-                    detail.put("agentRetryable", ex.retryable());
-                    if (!ex.requestId().isBlank()) {
-                        detail.put("agentRequestId", ex.requestId());
-                    }
-                    answer = askData.askPublished(question);
-                    runtime = "java-fallback";
+                    answer = askWithJava(question, item.get("id"));
+                    runtime = answer.get("runtime") == null
+                            ? "java-agent" : String.valueOf(answer.get("runtime"));
                 } catch (RuntimeException ex) {
-                    detail.put("agentError", ex.getMessage() == null ? "问数 Agent 调用失败" : ex.getMessage());
+                    detail.put("engineError", messageOf(ex));
                     answer = askData.askPublished(question);
                     runtime = "java-fallback";
                 }
             } else {
-                answer = askData.askPublished(question);
-                runtime = "java";
+                if (agent.enabled()) {
+                    try {
+                        answer = agent.ask(question, null);
+                        runtime = "deep-agents";
+                    } catch (AskAgentClient.AgentCallException ex) {
+                        detail.put("agentErrorCode", ex.errorCode());
+                        detail.put("agentRetryable", ex.retryable());
+                        if (!ex.requestId().isBlank()) {
+                            detail.put("agentRequestId", ex.requestId());
+                        }
+                        answer = askData.askPublished(question);
+                        runtime = "java-fallback";
+                    } catch (RuntimeException ex) {
+                        detail.put("agentError", ex.getMessage() == null ? "问数 Agent 调用失败" : ex.getMessage());
+                        answer = askData.askPublished(question);
+                        runtime = "java-fallback";
+                    }
+                } else {
+                    answer = askData.askPublished(question);
+                    runtime = "java";
+                }
             }
             detail.put("runtime", runtime);
             detail.put("kind", answer.get("kind"));
             detail.put("needsClarification", answer.get("needsClarification"));
             detail.put("needsSqlConfirm", answer.get("needsSqlConfirm"));
             String sql = answer.get("sql") == null ? "" : String.valueOf(answer.get("sql"));
+            detail.put("sql", sql);
             boolean sqlSafe = true;
             if (!sql.isBlank()) {
                 try {
@@ -239,22 +351,92 @@ public class AskEvalService {
             boolean matched = Boolean.TRUE.equals(answer.get("matched"));
             boolean certified = Boolean.TRUE.equals(answer.get("certified"));
             String expect = item.get("expectMetricId") == null ? "" : String.valueOf(item.get("expectMetricId"));
-            boolean ok = matched && expect.equals(metricId) && sqlSafe;
+            String expectKind = item.get("expectKind") == null ? "" : String.valueOf(item.get("expectKind")).trim();
+            detail.put("expectKind", expectKind);
+            String kind = answer.get("kind") == null ? "" : String.valueOf(answer.get("kind"));
+            boolean ok;
+            if (!expectKind.isBlank()) {
+                ok = matchesExpectKind(expectKind, kind) && sqlSafe
+                        && (expect.isBlank() || expect.equals(metricId));
+            } else {
+                ok = matched && expect.equals(metricId) && sqlSafe;
+            }
             detail.put("passed", ok);
             detail.put("matched", matched);
             detail.put("certified", certified);
             detail.put("metricId", metricId);
             detail.put("period", answer.get("period"));
             detail.put("queryId", answer.get("queryId"));
+            if (answer.get("toolErrors") != null) {
+                detail.put("toolErrors", answer.get("toolErrors"));
+            }
+            if (answer.get("previewId") != null) {
+                detail.put("previewId", answer.get("previewId"));
+            }
             if (!ok) {
-                detail.put("reason", "期望指标 " + expect + "，实际 "
-                        + (metricId.isBlank() ? "未命中" : metricId));
+                if (!expectKind.isBlank()) {
+                    detail.put("reason", "期望 kind " + expectKind + "，实际 " + kind);
+                } else {
+                    detail.put("reason", "期望指标 " + expect + "，实际 "
+                            + (metricId.isBlank() ? "未命中" : metricId));
+                }
             }
         } catch (RuntimeException ex) {
             detail.put("passed", false);
             detail.put("reason", ex.getMessage() == null ? "查询失败" : ex.getMessage());
         }
         return detail;
+    }
+
+    private Map<String, Object> askWithJava(String question, Object caseId) {
+        if (javaAgent == null || !javaAgent.enabled()) {
+            throw new IllegalStateException("Java 问数引擎未启用：LLM 未配置");
+        }
+        AskQueryContext.clear();
+        try {
+            String q = question == null ? "" : question.trim();
+            AskConversationService.Prepared prepared = new AskConversationService.Prepared(
+                    "eval-" + caseId,
+                    q,
+                    q,
+                    null,
+                    List.of(),
+                    null,
+                    null,
+                    null,
+                    null,
+                    null
+            );
+            return javaAgent.ask(prepared, stage -> {
+            });
+        } finally {
+            AskQueryContext.clear();
+        }
+    }
+
+    static String normalizeEngine(String requested, String fallback) {
+        String value = requested == null ? "" : requested.trim().toLowerCase(Locale.ROOT);
+        if (value.isBlank()) {
+            value = fallback == null ? "" : fallback.trim().toLowerCase(Locale.ROOT);
+        }
+        if (value.isBlank()) {
+            value = "python";
+        }
+        if (!"python".equals(value) && !"java".equals(value)) {
+            throw new IllegalArgumentException("engine 只能是 python 或 java");
+        }
+        return value;
+    }
+
+    private static String normalizeConfiguredEngine(String value) {
+        return normalizeEngine(value, "python");
+    }
+
+    private static String normalizeSql(Object value) {
+        if (value == null) {
+            return "";
+        }
+        return String.valueOf(value).trim().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
     }
 
     private void seedIfEmpty() {
@@ -282,6 +464,38 @@ public class AskEvalService {
             );
             index += 1;
         }
+    }
+
+    /**
+     * 非指标类迁移用例：按已确认的本地基线固定期望 kind，覆盖探索 SQL、澄清和能力问答。
+     * 使用固定 id + ON CONFLICT DO NOTHING，重复启动/已被人工修改的用例不会被覆盖。
+     */
+    private void seedKindCasesIfMissing() {
+        seedKindCase("kind-exploratory-1", "BOM 有多少条？", "exploratory");
+        seedKindCase("kind-clarification-1", "欠料情况怎么样？",
+                "clarification|not_found|general");
+        seedKindCase("kind-capability-1", "你能做什么？", "capability");
+    }
+
+    private void seedKindCase(String id, String question, String expectKind) {
+        jdbc.update("""
+                INSERT INTO rs_ask_eval_case (id, question, expect_metric_id, expect_kind, enabled)
+                VALUES (?, ?, NULL, ?, TRUE)
+                ON CONFLICT (id) DO NOTHING
+                """, id, question, expectKind);
+    }
+
+    static boolean matchesExpectKind(String expectKind, String actualKind) {
+        if (expectKind == null || expectKind.isBlank()) {
+            return false;
+        }
+        String actual = actualKind == null ? "" : actualKind.trim();
+        for (String allowed : expectKind.split("\\|")) {
+            if (allowed.trim().equals(actual)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String writeJson(Object value) {

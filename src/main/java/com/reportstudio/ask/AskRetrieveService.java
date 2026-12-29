@@ -9,6 +9,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -17,6 +18,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Service
@@ -39,6 +41,8 @@ public class AskRetrieveService {
     private final SemanticAdminService semantic;
     private final ObjectMapper mapper;
     private final ConcurrentHashMap<Long, CachedIndex> cache = new ConcurrentHashMap<>();
+    private final Set<Long> refreshing = ConcurrentHashMap.newKeySet();
+    private final Object rebuildLock = new Object();
 
     public AskRetrieveService(JdbcTemplate jdbc,
                               SchemaCatalogService schemas,
@@ -51,7 +55,7 @@ public class AskRetrieveService {
     }
 
     public Map<String, Object> search(String query, long datasourceId, String tenantId, Set<String> blocked) {
-        ensureIndex(datasourceId);
+        ensureIndex(datasourceId, blocked);
         String question = query == null ? "" : query.trim();
         List<String> keys = expandKeys(question, glossaryGroups());
         CachedIndex index = cache.get(datasourceId);
@@ -209,57 +213,156 @@ public class AskRetrieveService {
         }
     }
 
-    public synchronized void ensureIndex(long datasourceId) {
+    public synchronized void ensureIndex(long datasourceId, Set<String> blocked) {
+        Set<String> blockedView = blocked == null ? Set.of() : blocked;
+        String signature = blockedSignature(blockedView);
         CachedIndex cached = cache.get(datasourceId);
         long now = System.currentTimeMillis();
-        if (cached != null && now - cached.loadedAt < INDEX_TTL_MS
-                && cached.docs.stream().anyMatch(doc -> "table".equals(doc.kind))) {
+        if (cached != null && hasTableDocs(cached.docs)) {
+            if (!signature.equals(indexBlockedSignature(cached.docs))
+                    || containsBlockedDocs(cached.docs, blockedView)) {
+                refreshAsync(datasourceId, blockedView);
+                return;
+            }
+            if (now - cached.loadedAt < INDEX_TTL_MS) {
+                return;
+            }
+            if (hasStaleTableDocs(datasourceId)) {
+                refreshAsync(datasourceId, blockedView);
+            } else {
+                cache.put(datasourceId, new CachedIndex(cached.docs, now));
+            }
             return;
         }
         List<RetrieveDoc> loaded = loadDocs(datasourceId);
-        if (loaded.stream().noneMatch(doc -> "table".equals(doc.kind))) {
-            rebuild(datasourceId);
+        if (!hasTableDocs(loaded)) {
+            rebuild(datasourceId, blockedView);
             loaded = loadDocs(datasourceId);
-        } else if (cached == null || now - cached.loadedAt >= INDEX_TTL_MS) {
-            try {
-                Integer stale = jdbc.queryForObject("""
-                        SELECT COUNT(*) FROM rs_ask_retrieve_doc
-                        WHERE datasource_id = ? AND kind = 'table'
-                          AND updated_at < CURRENT_TIMESTAMP - INTERVAL '15 minutes'
-                        """, Integer.class, datasourceId);
-                if (stale != null && stale > 0) {
-                    rebuild(datasourceId);
-                    loaded = loadDocs(datasourceId);
-                }
-            } catch (RuntimeException ignored) {
-                // H2/MySQL 可能不支持该 INTERVAL 写法，沿用已加载索引。
+            if (hasTableDocs(loaded)) {
+                cache.put(datasourceId, new CachedIndex(loaded, System.currentTimeMillis()));
             }
+            return;
         }
-        if (loaded.stream().anyMatch(doc -> "table".equals(doc.kind))) {
-            cache.put(datasourceId, new CachedIndex(loaded, System.currentTimeMillis()));
+        cache.put(datasourceId, new CachedIndex(loaded, now));
+        if (!signature.equals(indexBlockedSignature(loaded))
+                || containsBlockedDocs(loaded, blockedView)
+                || hasStaleTableDocs(datasourceId)) {
+            refreshAsync(datasourceId, blockedView);
         }
     }
 
-    synchronized void rebuild(long datasourceId) {
+    private static boolean hasTableDocs(List<RetrieveDoc> docs) {
+        return docs.stream().anyMatch(doc -> "table".equals(doc.kind));
+    }
+
+    private static String blockedSignature(Set<String> blocked) {
+        List<String> sorted = new ArrayList<>();
+        if (blocked != null) {
+            sorted.addAll(blocked);
+        }
+        sorted.sort(String::compareTo);
+        byte[] bytes = String.join("\n", sorted)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        return UUID.nameUUIDFromBytes(bytes).toString().replace("-", "");
+    }
+
+    private static String indexBlockedSignature(List<RetrieveDoc> docs) {
+        for (RetrieveDoc doc : docs) {
+            if ("meta".equals(doc.kind) && "blocked_signature".equals(doc.refKey)) {
+                return doc.body;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 已存在的旧索引可能包含后来被屏蔽的表。结果返回前还会再过滤一次，
+     * 但发现索引里仍有屏蔽表时应尽快触发后台重建，把脏数据从索引本身清掉。
+     */
+    private static boolean containsBlockedDocs(List<RetrieveDoc> docs, Set<String> blocked) {
+        if (blocked == null || blocked.isEmpty()) {
+            return false;
+        }
+        for (RetrieveDoc doc : docs) {
+            String schema = String.valueOf(doc.extra.getOrDefault("schema", ""));
+            String table = "field".equals(doc.kind)
+                    ? String.valueOf(doc.extra.getOrDefault("table", ""))
+                    : String.valueOf(doc.extra.getOrDefault("name", ""));
+            if (("table".equals(doc.kind) || "field".equals(doc.kind))
+                    && !table.isBlank() && blocked(blocked, schema, table)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasStaleTableDocs(long datasourceId) {
         try {
-            jdbc.update("DELETE FROM rs_ask_retrieve_doc WHERE datasource_id = ? AND kind <> 'document'", datasourceId);
-            try {
-                indexGlossary(datasourceId);
-            } catch (RuntimeException ex) {
-                LOG.warn("写入术语检索索引失败：{}", ex.getMessage());
-            }
-            try {
-                indexDocuments(0);
-            } catch (RuntimeException ex) {
-                LOG.warn("写入文档检索索引失败：{}", ex.getMessage());
-            }
-            indexSchema(datasourceId);
-        } catch (RuntimeException ex) {
-            LOG.warn("重建问数检索索引失败：{}", ex.getMessage());
+            Integer stale = jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM rs_ask_retrieve_doc
+                    WHERE datasource_id = ? AND kind = 'table'
+                      AND updated_at < CURRENT_TIMESTAMP - INTERVAL '15 minutes'
+                    """, Integer.class, datasourceId);
+            return stale != null && stale > 0;
+        } catch (RuntimeException ignored) {
+            // H2/MySQL 可能不支持该 INTERVAL 写法，沿用已加载索引。
+            return false;
         }
     }
 
-    private void indexSchema(long datasourceId) {
+    /**
+     * 重建索引耗时可达数分钟，不能放进用户请求线程；继续用旧索引回答当前问题，
+     * 同一数据源同一时刻只允许一个后台刷新任务。
+     */
+    private void refreshAsync(long datasourceId, Set<String> blocked) {
+        if (!refreshing.add(datasourceId)) {
+            return;
+        }
+        Set<String> blockedSnapshot = blocked == null ? Set.of() : Set.copyOf(blocked);
+        CompletableFuture.runAsync(() -> {
+            try {
+                long started = System.currentTimeMillis();
+                rebuild(datasourceId, blockedSnapshot);
+                List<RetrieveDoc> refreshed = loadDocs(datasourceId);
+                if (hasTableDocs(refreshed)) {
+                    cache.put(datasourceId, new CachedIndex(refreshed, System.currentTimeMillis()));
+                }
+                LOG.info("问数检索索引后台刷新完成：datasourceId={}, durationMs={}",
+                        datasourceId, System.currentTimeMillis() - started);
+            } catch (RuntimeException ex) {
+                LOG.warn("问数检索索引后台刷新失败：datasourceId={}, message={}",
+                        datasourceId, ex.getMessage());
+            } finally {
+                refreshing.remove(datasourceId);
+            }
+        });
+    }
+
+    void rebuild(long datasourceId, Set<String> blocked) {
+        synchronized (rebuildLock) {
+            try {
+                jdbc.update("DELETE FROM rs_ask_retrieve_doc WHERE datasource_id = ? AND kind <> 'document'", datasourceId);
+                try {
+                    indexGlossary(datasourceId);
+                } catch (RuntimeException ex) {
+                    LOG.warn("写入术语检索索引失败：{}", ex.getMessage());
+                }
+                try {
+                    indexDocuments(0);
+                } catch (RuntimeException ex) {
+                    LOG.warn("写入文档检索索引失败：{}", ex.getMessage());
+                }
+                indexSchema(datasourceId, blocked);
+                String signature = blockedSignature(blocked);
+                insertBatch(Collections.singletonList(docRow(datasourceId, "meta", "blocked_signature",
+                        "blocked_signature", signature, Map.of("signature", signature))));
+            } catch (RuntimeException ex) {
+                LOG.warn("重建问数检索索引失败：{}", ex.getMessage());
+            }
+        }
+    }
+
+    private void indexSchema(long datasourceId, Set<String> blocked) {
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> schemaRows = (List<Map<String, Object>>) schemas.catalog(datasourceId).get("schemas");
         List<Object[]> batch = new ArrayList<>();
@@ -273,6 +376,9 @@ public class AskRetrieveService {
                 }
                 for (Map<String, Object> table : tables) {
                     String name = String.valueOf(table.get("name"));
+                    if (blocked(blocked, schemaName, name)) {
+                        continue;
+                    }
                     String comment = table.get("comment") == null ? "" : String.valueOf(table.get("comment"));
                     Map<String, Object> extra = new LinkedHashMap<>();
                     extra.put("schema", schemaName);
@@ -287,6 +393,9 @@ public class AskRetrieveService {
         for (Map<String, Object> column : schemas.listColumns(datasourceId)) {
             String schemaName = String.valueOf(column.get("schema"));
             String tableName = String.valueOf(column.get("table"));
+            if (blocked(blocked, schemaName, tableName)) {
+                continue;
+            }
             String columnName = String.valueOf(column.get("column"));
             String comment = column.get("comment") == null ? "" : String.valueOf(column.get("comment"));
             String tableComment = column.get("tableComment") == null ? "" : String.valueOf(column.get("tableComment"));
@@ -623,11 +732,21 @@ public class AskRetrieveService {
     }
 
     private static boolean blocked(Set<String> blocked, String schema, String name) {
-        if (blocked == null || blocked.isEmpty()) {
+        if (blocked == null || blocked.isEmpty() || name == null || name.isBlank()) {
             return false;
         }
-        String table = name == null ? "" : name.toLowerCase(Locale.ROOT);
-        return blocked.contains(table) || blocked.contains((schema + "." + name).toLowerCase(Locale.ROOT));
+        String table = name.trim().toLowerCase(Locale.ROOT);
+        if (schema != null && !schema.isBlank()) {
+            // 仅匹配同 schema 的条目；裸表名条目是历史无 schema 的通配屏蔽。
+            return blocked.contains((schema.trim() + "." + name).toLowerCase(Locale.ROOT))
+                    || blocked.contains(table);
+        }
+        for (String item : blocked) {
+            if (item.equals(table) || item.endsWith("." + table)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Object[] docRow(long datasourceId, String kind, String refKey, String title, String body, Map<String, Object> extra) {

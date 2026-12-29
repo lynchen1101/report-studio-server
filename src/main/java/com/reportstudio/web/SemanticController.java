@@ -1,6 +1,7 @@
 package com.reportstudio.web;
 
 import com.reportstudio.ask.SemanticAdminService;
+import com.reportstudio.ask.AskExploreService;
 import com.reportstudio.query.SchemaCatalogService;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -20,10 +21,13 @@ import java.util.Map;
 public class SemanticController {
     private final SemanticAdminService semantic;
     private final SchemaCatalogService schemas;
+    private final AskExploreService explore;
 
-    public SemanticController(SemanticAdminService semantic, SchemaCatalogService schemas) {
+    public SemanticController(SemanticAdminService semantic, SchemaCatalogService schemas,
+                              AskExploreService explore) {
         this.semantic = semantic;
         this.schemas = schemas;
+        this.explore = explore;
     }
 
     @GetMapping("/overview")
@@ -100,7 +104,7 @@ public class SemanticController {
 
     @GetMapping("/metadata/catalog")
     public Map<String, Object> metadataCatalog(@RequestParam long datasourceId) {
-        return schemas.catalog(datasourceId);
+        return explore.metadataCatalog(datasourceId);
     }
 
     @GetMapping("/metadata/catalog/tables")

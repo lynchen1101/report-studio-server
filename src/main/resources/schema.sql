@@ -159,8 +159,11 @@ CREATE TABLE IF NOT EXISTS rs_ask_eval_case (
   id VARCHAR(64) PRIMARY KEY,
   question VARCHAR(200) NOT NULL,
   expect_metric_id VARCHAR(64),
+  expect_kind VARCHAR(32),
   enabled BOOLEAN NOT NULL DEFAULT TRUE
 );
+
+ALTER TABLE rs_ask_eval_case ADD COLUMN IF NOT EXISTS expect_kind VARCHAR(32);
 
 CREATE TABLE IF NOT EXISTS rs_ask_eval_run (
   id VARCHAR(32) PRIMARY KEY,

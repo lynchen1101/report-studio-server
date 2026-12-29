@@ -8,6 +8,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
@@ -78,12 +79,18 @@ public class AskHistoryController {
     }
 
     @PostMapping("/eval/run")
-    public Map<String, Object> runEval() {
-        return eval.run();
+    public Map<String, Object> runEval(@RequestParam(required = false) String engine) {
+        return eval.run(engine);
     }
 
     @PostMapping("/eval/run-async")
-    public Map<String, Object> runEvalAsync() {
-        return eval.runAsync();
+    public Map<String, Object> runEvalAsync(@RequestParam(required = false) String engine) {
+        return eval.runAsync(engine);
+    }
+
+    @PostMapping("/eval/compare")
+    public Map<String, Object> compareEval(@RequestParam(defaultValue = "python") String engineA,
+                                           @RequestParam(defaultValue = "java") String engineB) {
+        return eval.compare(engineA, engineB);
     }
 }

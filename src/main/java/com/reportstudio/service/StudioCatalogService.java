@@ -12,6 +12,7 @@ import com.reportstudio.repo.DatasetRepository;
 import com.reportstudio.repo.DatasourceRepository;
 import com.reportstudio.security.OutboundPolicy;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -149,6 +150,7 @@ public class StudioCatalogService {
         paramSync.persist(reportId);
     }
 
+    @Transactional
     public Dataset createDataset(String name, Long datasourceId, String sql, String kind, Long reportId) {
         if (reportId != null) {
             requireReport(reportId);

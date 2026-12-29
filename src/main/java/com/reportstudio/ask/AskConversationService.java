@@ -2,6 +2,8 @@ package com.reportstudio.ask;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
@@ -27,6 +29,9 @@ public class AskConversationService {
     private final AskHistoryService history;
     private final AskDocumentService documents;
     private final AskMetrics metrics;
+    private final AskAgent javaAgent;
+    private final String engine;
+    private final int javaCanaryPercent;
 
     public AskConversationService(AskDataService askData,
                                   @Lazy AskExploreService explore,
@@ -34,12 +39,40 @@ public class AskConversationService {
                                   AskHistoryService history,
                                   AskDocumentService documents,
                                   AskMetrics metrics) {
+        this(askData, explore, agent, history, documents, metrics, null, "python", 0);
+    }
+
+    public AskConversationService(AskDataService askData,
+                                  @Lazy AskExploreService explore,
+                                  AskAgentClient agent,
+                                  AskHistoryService history,
+                                  AskDocumentService documents,
+                                  AskMetrics metrics,
+                                  @Lazy AskAgent javaAgent,
+                                  @Value("${report-studio.ask.engine:python}") String engine) {
+        this(askData, explore, agent, history, documents, metrics,
+                javaAgent, engine, 0);
+    }
+
+    @Autowired
+    public AskConversationService(AskDataService askData,
+                                  @Lazy AskExploreService explore,
+                                  AskAgentClient agent,
+                                  AskHistoryService history,
+                                  AskDocumentService documents,
+                                  AskMetrics metrics,
+                                  @Lazy AskAgent javaAgent,
+                                  @Value("${report-studio.ask.engine:python}") String engine,
+                                  @Value("${report-studio.ask.java-canary-percent:0}") int javaCanaryPercent) {
         this.askData = askData;
         this.explore = explore;
         this.agent = agent;
         this.history = history;
         this.documents = documents;
         this.metrics = metrics;
+        this.javaAgent = javaAgent;
+        this.engine = engine == null ? "python" : engine.trim().toLowerCase(Locale.ROOT);
+        this.javaCanaryPercent = Math.max(0, Math.min(100, javaCanaryPercent));
     }
 
     public Map<String, Object> answer(AskTurn turn) {
@@ -99,7 +132,32 @@ public class AskConversationService {
         stages.accept(stage("understand", "正在检索元数据和字段"));
         stages.accept(stage("plan", "正在规划认证查询或探索查询"));
         Map<String, Object> answer;
-        if (agent.enabled()) {
+        boolean canaryJava = !"java".equals(engine)
+                && javaAgent != null
+                && javaAgent.enabled()
+                && AskEngineCanary.inCanary(
+                        prepared.conversationId(), prepared.history(), javaCanaryPercent);
+        boolean javaMode = "java".equals(engine) || canaryJava;
+        if (canaryJava) {
+            metrics.increment("ask.engine.canary.java");
+        }
+        if (javaMode && javaAgent != null && javaAgent.enabled()) {
+            metrics.increment("ask.agent.calls");
+            metrics.increment("ask.engine.java.calls");
+            try {
+                stages.accept(stage("execute", "正在由 Java 问数引擎规划并执行查询"));
+                answer = javaAgent.ask(prepared, stages);
+            } catch (RuntimeException ex) {
+                metrics.increment("ask.engine.java.fallback");
+                LOG.warn("Java 问数引擎失败，回退到确定性 Java 语义查询：{}", ex.getMessage(), ex);
+                stages.accept(stage("execute", "规划层暂不可用，正在回退到语义查询"));
+                answer = deterministicJavaFallback(prepared);
+            }
+        } else if (javaMode) {
+            stages.accept(stage("execute", prepared.selectedTable() == null
+                    ? "正在按已发布语义查询" : "正在按元数据探索查询"));
+            answer = deterministicJavaFallback(prepared);
+        } else if (agent.enabled()) {
             metrics.increment("ask.agent.calls");
             try {
                 stages.accept(stage("execute", "正在按规划执行查询"));
@@ -129,7 +187,9 @@ public class AskConversationService {
             stages.accept(stage("execute", prepared.selectedTable() == null ? "正在按已发布语义查询" : "正在按元数据探索查询"));
             answer = javaAsk(prepared);
         }
-        answer = recoverUnmatched(prepared, answer, stages);
+        if (!javaMode) {
+            answer = recoverUnmatched(prepared, answer, stages);
+        }
         answer = coerceSqlConfirm(prepared, answer);
         answer = adaptClarifications(answer);
         if (Boolean.TRUE.equals(answer.get("needsSqlConfirm")) || Boolean.TRUE.equals(answer.get("needsClarification"))) {
@@ -340,7 +400,13 @@ public class AskConversationService {
     }
 
     Prepared prepare(AskTurn turn) {
-        return prepare(turn, !agent.enabled());
+        // 旧 Java 启发式澄清只在没有任何 Agent 规划器可用时启用。
+        // Java 引擎成为默认且 Python agent-url 被清空后，不能再走这套前置澄清，
+        // 否则认证指标问题会在进入 Java 引擎前被旧启发式截成 clarification。
+        boolean legacyHeuristics = !agent.enabled()
+                && !"java".equals(engine)
+                && (javaAgent == null || !javaAgent.enabled());
+        return prepare(turn, legacyHeuristics);
     }
 
     Prepared prepare(AskTurn turn, boolean legacyHeuristics) {
@@ -413,6 +479,48 @@ public class AskConversationService {
             );
         }
         return askData.ask(prepared.question(), prepared.semanticVersion(), prepared.selectedMetricId());
+    }
+
+    /**
+     * Java 引擎出现基础设施异常时的确定性兜底：只做已发布口径的规则匹配与确定性编译查询，
+     * 不再切换到第二套 LLM 规划器（旧 explore.answer 单次生成路径）。
+     */
+    private Map<String, Object> deterministicJavaFallback(Prepared prepared) {
+        try {
+            SemanticCatalog view = askData.lockedCatalog(prepared.semanticVersion());
+            Map<String, Object> answer;
+            if (prepared.selectedTable() != null) {
+                String schema = text(prepared.selectedTable().get("schema"));
+                String table = text(prepared.selectedTable().get("name"));
+                answer = schema.isBlank() || table.isBlank()
+                        ? explore.guide(prepared.originalQuestion(), view.version())
+                        : explore.guide(prepared.originalQuestion(), view.version(), schema, table);
+            } else {
+                answer = askData.previewQuestion(
+                        view, prepared.question(), prepared.selectedMetricId());
+            }
+            if (answer == null) {
+                answer = new LinkedHashMap<>();
+            }
+            answer.putIfAbsent("semanticVersion", view.version());
+            answer.put("runtime", "java-fallback");
+            return answer;
+        } catch (RuntimeException ex) {
+            LOG.warn("Java 确定性回退失败：{}", ex.getMessage(), ex);
+            Map<String, Object> fallback = new LinkedHashMap<>();
+            fallback.put("queryId", "");
+            fallback.put("question", prepared.originalQuestion());
+            fallback.put("matched", false);
+            fallback.put("certified", false);
+            fallback.put("llmEnabled", true);
+            fallback.put("runtime", "java-fallback");
+            fallback.put("semanticVersion", prepared.semanticVersion());
+            fallback.put("kind", AnswerKind.UNRESOLVED.value());
+            fallback.put("explorationAvailable", false);
+            fallback.put("needsExploration", false);
+            fallback.put("conclusion", "问数服务暂不可用，请稍后重试。");
+            return fallback;
+        }
     }
 
     private Map<String, Object> detectClarification(String original, String rewritten, SemanticCatalog catalog, String conversationId) {

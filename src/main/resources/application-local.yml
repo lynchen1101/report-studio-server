@@ -1,0 +1,11 @@
+spring:
+  datasource:
+    url: jdbc:postgresql://${PG_HOST:127.0.0.1}:${PG_PORT:5432}/${PG_DATABASE:report_studio}?currentSchema=${PG_SCHEMA:report}
+    username: ${PG_USER:admin}
+    password: ${PG_PASSWORD:123456}
+    driver-class-name: org.postgresql.Driver
+  sql:
+    init:
+      mode: always
+      encoding: UTF-8
+      schema-locations: classpath:schema.sql

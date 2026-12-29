@@ -85,6 +85,46 @@ public class AskExploreService {
         return catalog;
     }
 
+    /**
+     * 元数据管理页的 schema 列表：tableCount 只统计当前发布版本未屏蔽的表。
+     * 同时返回 totalTableCount / blockedTableCount 供管理端展示说明。
+     */
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> metadataCatalog(long datasourceId) {
+        Map<String, Object> catalog = schemas.catalog(datasourceId);
+        Map<String, Object> published = semantic.publishedCatalog(AskQueryContext.version(null));
+        Object metadataRaw = published.get("metadata");
+        Map<String, Object> metadata = metadataRaw instanceof Map<?, ?> raw
+                ? (Map<String, Object>) raw : Map.of();
+        Set<String> blocked = blockedTables(metadata.get("blockedTables"), datasourceId);
+        Object rawSchemas = catalog.get("schemas");
+        if (rawSchemas instanceof List<?> schemaList) {
+            for (Object item : schemaList) {
+                if (!(item instanceof Map<?, ?> schema)) {
+                    continue;
+                }
+                Map<String, Object> row = (Map<String, Object>) schema;
+                String schemaName = String.valueOf(row.get("name"));
+                int total = row.get("tableCount") instanceof Number number ? number.intValue() : 0;
+                Object tablesRaw = schemas.tables(datasourceId, schemaName, "").get("tables");
+                if (!(tablesRaw instanceof List<?> tables)) {
+                    continue;
+                }
+                int allowed = 0;
+                for (Object table : tables) {
+                    if (table instanceof Map<?, ?> tableMap
+                            && !isBlocked(blocked, schemaName, String.valueOf(tableMap.get("name")))) {
+                        allowed++;
+                    }
+                }
+                row.put("totalTableCount", total);
+                row.put("blockedTableCount", Math.max(0, total - allowed));
+                row.put("tableCount", allowed);
+            }
+        }
+        return catalog;
+    }
+
     public Map<String, Object> search(String query) {
         String keyword = query == null ? "" : query.trim();
         PublishedMeta meta = published();
@@ -542,7 +582,7 @@ public class AskExploreService {
                     schema = raw.substring(0, dot);
                     name = raw.substring(dot + 1);
                 }
-                if (meta.blocked(schema, name) || meta.blocked("", name)) {
+                if (meta.blocked(schema, name)) {
                     throw new IllegalArgumentException("SQL 使用了已屏蔽的表：" + raw);
                 }
             }
@@ -561,8 +601,7 @@ public class AskExploreService {
         long datasourceId = AskQueryContext.datasource(number(catalog.get("defaultDatasourceId"), number(metadata.get("defaultDatasourceId"), 2)));
         String tenantId = AskQueryContext.tenant(String.valueOf(catalog.getOrDefault("defaultTenant", metadata.getOrDefault("defaultTenant", "100008"))));
         String version = String.valueOf(catalog.getOrDefault("semanticVersion", ""));
-        Set<String> blocked = new LinkedHashSet<>();
-        addBlocked(blocked, metadata.get("blockedTables"));
+        Set<String> blocked = blockedTables(metadata.get("blockedTables"), datasourceId);
         Set<String> pii = new LinkedHashSet<>();
         Object piiRaw = metadata.get("piiColumns");
         if (piiRaw instanceof List<?> list) {
@@ -575,20 +614,51 @@ public class AskExploreService {
         return new PublishedMeta(version, datasourceId, tenantId, blocked, pii);
     }
 
-    private static void addBlocked(Set<String> blocked, Object blockedRaw) {
+    private static Set<String> blockedTables(Object blockedRaw, long datasourceId) {
+        Set<String> blocked = new LinkedHashSet<>();
         if (!(blockedRaw instanceof List<?> list)) {
-            return;
+            return blocked;
         }
         for (Object item : list) {
             if (item instanceof Map<?, ?> map) {
+                Object rawDatasource = map.get("datasourceId");
+                if (rawDatasource != null && !String.valueOf(rawDatasource).isBlank()) {
+                    long itemDatasource = number(rawDatasource, -1);
+                    if (itemDatasource > 0 && itemDatasource != datasourceId) {
+                        continue;
+                    }
+                }
                 String schema = String.valueOf(map.get("schema") == null ? "" : map.get("schema"));
                 String name = String.valueOf(map.get("name") == null ? "" : map.get("name"));
                 if (!name.isBlank()) {
-                    blocked.add((schema + "." + name).toLowerCase(Locale.ROOT));
-                    blocked.add(name.toLowerCase(Locale.ROOT));
+                    if (schema.isBlank()) {
+                        // 兼容历史无 schema 的条目：作为通配屏蔽保留。
+                        blocked.add(name.toLowerCase(Locale.ROOT));
+                    } else {
+                        blocked.add((schema + "." + name).toLowerCase(Locale.ROOT));
+                    }
                 }
             }
         }
+        return blocked;
+    }
+
+    static boolean isBlocked(Set<String> blocked, String schema, String name) {
+        if (blocked == null || blocked.isEmpty() || name == null || name.isBlank()) {
+            return false;
+        }
+        String table = name.trim().toLowerCase(Locale.ROOT);
+        if (schema != null && !schema.isBlank()) {
+            return blocked.contains((schema.trim() + "." + name).toLowerCase(Locale.ROOT))
+                    || blocked.contains(table);
+        }
+        // 未带 schema 的 SQL 表名无法确定实际落点，保守按任意 schema 的同名屏蔽处理。
+        for (String item : blocked) {
+            if (item.equals(table) || item.endsWith("." + table)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String extractSql(String content) {
@@ -904,14 +974,7 @@ public class AskExploreService {
 
     private record PublishedMeta(String version, long datasourceId, String tenantId, Set<String> blocked, Set<String> pii) {
         boolean blocked(String schema, String name) {
-            String table = name == null ? "" : name.toLowerCase(Locale.ROOT);
-            if (table.isBlank()) {
-                return false;
-            }
-            if (schema != null && !schema.isBlank() && blocked.contains((schema + "." + name).toLowerCase(Locale.ROOT))) {
-                return true;
-            }
-            return blocked.contains(table);
+            return isBlocked(blocked, schema, name);
         }
 
         boolean pii(String column) {

@@ -1,0 +1,648 @@
+package com.reportstudio.ask;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.reportstudio.observability.AskMetrics;
+import net.sf.jsqlparser.parser.CCJSqlParserUtil;
+import net.sf.jsqlparser.statement.Statement;
+import net.sf.jsqlparser.util.TablesNamesFinder;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+
+/**
+ * Java 问数引擎：一个有界的模型工具调用循环 + {@link AskFlowState} 唯一终态状态机。
+ *
+ * <p>所有工具直接调用进程内领域服务；执行 SQL 只能通过 {@link AskExploreService#preview}
+ * 产生待确认预览，SQL 校验、屏蔽表、租户谓词和一次性 previewId 仍由既有服务负责。</p>
+ */
+@Service
+public class AskAgent {
+    private static final Logger LOG = LoggerFactory.getLogger(AskAgent.class);
+    public static final String RUNTIME = "java-agent";
+    public static final String AGENT_NAME = "report-studio-java-agent";
+    private static final String SYSTEM_PROMPT = loadSystemPrompt();
+
+    private final AskDataService askData;
+    private final AskExploreService explore;
+    private final SemanticAdminService semantic;
+    private final AskLlmClient llm;
+    private final AskMetrics metrics;
+    private final ObjectMapper mapper;
+    private final int maxSteps;
+    private final long totalTimeoutMs;
+
+    public AskAgent(AskDataService askData,
+                    AskExploreService explore,
+                    SemanticAdminService semantic,
+                    AskLlmClient llm,
+                    AskMetrics metrics,
+                    ObjectMapper mapper,
+                    @Value("${report-studio.ask.agent-max-steps:8}") int maxSteps,
+                    @Value("${report-studio.ask.agent-total-timeout-ms:120000}") long totalTimeoutMs) {
+        this.askData = askData;
+        this.explore = explore;
+        this.semantic = semantic;
+        this.llm = llm;
+        this.metrics = metrics;
+        this.mapper = mapper;
+        this.maxSteps = Math.max(1, maxSteps);
+        this.totalTimeoutMs = Math.max(1_000L, totalTimeoutMs);
+    }
+
+    public boolean enabled() {
+        return llm != null && llm.enabled();
+    }
+
+    public Map<String, Object> ask(AskConversationService.Prepared prepared,
+                                   Consumer<Map<String, String>> stages) {
+        if (!enabled()) {
+            throw new IllegalStateException("Java 问数引擎未启用：LLM 未配置");
+        }
+        SemanticCatalog view = askData.lockedCatalog(prepared.semanticVersion());
+        String version = view.version();
+        String requestedVersion = prepared.semanticVersion();
+        if (requestedVersion != null && !requestedVersion.isBlank()
+                && !requestedVersion.trim().equals(version)) {
+            throw new IllegalStateException("语义版本未锁定：" + requestedVersion);
+        }
+        String tenantId = AskQueryContext.tenant(view.defaultTenant());
+        long datasourceId = AskQueryContext.datasource(view.defaultDatasourceId());
+        AskFlowState state = new AskFlowState(
+                version, tenantId, datasourceId,
+                prepared.selectedMetricId(), prepared.selectedTable(), RUNTIME);
+        Map<String, Object> catalog = semantic.publishedCatalogForAgent(version);
+        requireScope(catalog, state, "get_published_catalog");
+        state.recordCatalog(catalog);
+        Map<String, Object> deterministic = tryPublishedMetricPreflight(prepared, view, state);
+        if (deterministic != null) {
+            metrics.add("ask.engine.java.steps", 0L);
+            recordAnswerMetrics(state, deterministic);
+            return deterministic;
+        }
+
+        List<Map<String, Object>> messages = new ArrayList<>();
+        messages.add(message("system", SYSTEM_PROMPT));
+        messages.add(message("user", buildUserPrompt(prepared)));
+        List<Map<String, Object>> toolDefs = AskToolSchema.tools();
+        long deadline = System.nanoTime()
+                + TimeUnit.MILLISECONDS.toNanos(totalTimeoutMs);
+        int steps = 0;
+        if (stages != null) {
+            stages.accept(stage("plan", "正在由 Java 问数引擎规划查询路径"));
+        }
+        try {
+            while (steps < maxSteps && !state.isTerminal()) {
+                if (System.nanoTime() >= deadline) {
+                    state.recordFatal("AGENT_TIMEOUT", "问数规划超过总时间预算");
+                    break;
+                }
+                AskLlmClient.ChatResult result = llm.chat(List.copyOf(messages), toolDefs);
+                steps++;
+                state.recordAssistantText(result.content());
+                if (result.toolCalls() == null || result.toolCalls().isEmpty()) {
+                    break;
+                }
+                Map<String, Object> assistant = result.assistantMessage() == null
+                        ? new LinkedHashMap<>()
+                        : new LinkedHashMap<>(result.assistantMessage());
+                if (assistant.isEmpty()) {
+                    assistant.put("role", "assistant");
+                    assistant.put("content", result.content() == null ? "" : result.content());
+                }
+                messages.add(assistant);
+                for (AskLlmClient.ToolCall call : result.toolCalls()) {
+                    if (state.isTerminal()) {
+                        break;
+                    }
+                    if (System.nanoTime() >= deadline) {
+                        state.recordFatal("AGENT_TIMEOUT", "问数规划超过总时间预算");
+                        break;
+                    }
+                    Map<String, Object> toolResult = invokeTool(call, state);
+                    if (state.isTerminal()) {
+                        break;
+                    }
+                    Map<String, Object> toolMessage = new LinkedHashMap<>();
+                    toolMessage.put("role", "tool");
+                    toolMessage.put("tool_call_id", call.id());
+                    toolMessage.put("content", json(toolResult));
+                    messages.add(toolMessage);
+                }
+            }
+            if (!state.isTerminal() && steps >= maxSteps) {
+                // 模型在元数据检索/澄清判断上来回试探但未给终态时，不要把半成品暴露为服务故障；
+                // 让用户确认口径比返回 unresolved 更接近真实问数场景。
+                state.recordResponse(
+                        "clarification",
+                        "已检索当前可用口径和元数据，但还不足以给出确定答案。"
+                                + "请补充或确认统计对象、时间范围、过滤条件和分组维度。",
+                        List.of("统计对象", "时间范围", "过滤条件", "分组维度"));
+                metrics.increment("ask.engine.java.max_steps_clarify");
+                LOG.info("Java 问数引擎达到最大步数 {}，转为澄清终态", maxSteps);
+            }
+        } catch (AskLlmClient.LlmCallException ex) {
+            LOG.warn("Java 问数引擎模型调用失败：status={}, retryable={}, message={}",
+                    ex.status(), ex.retryable(), ex.getMessage());
+            throw new IllegalStateException("问数模型调用失败：" + ex.getMessage(), ex);
+        } finally {
+            metrics.add("ask.engine.java.steps", steps);
+        }
+        Map<String, Object> answer = state.buildAnswer(prepared.originalQuestion(), prepared.conversationId());
+        recordAnswerMetrics(state, answer);
+        return answer;
+    }
+
+    /**
+     * 已发布指标确定性优先：先走既有 Java 编译器做规则匹配，命中后直接执行认证查询，
+     * 不让模型在认证口径和探索 SQL 之间自由选择。规则未命中、无已发布口径或用户已选表时
+     * 才进入模型工具循环。
+     */
+    private Map<String, Object> tryPublishedMetricPreflight(
+            AskConversationService.Prepared prepared, SemanticCatalog view, AskFlowState state) {
+        if (prepared.selectedTable() != null) {
+            return null;
+        }
+        try {
+            String metricId = prepared.selectedMetricId();
+            if (metricId == null || metricId.isBlank()) {
+                metricId = metricIdForExactSample(view, prepared.question());
+            }
+            Map<String, Object> compiled = askData.compilePublished(
+                    prepared.question(), metricId, state.semanticVersion());
+            if (compiled == null || !Boolean.TRUE.equals(compiled.get("matched"))) {
+                return null;
+            }
+            Map<String, Object> result = askData.queryPublished(
+                    prepared.question(), metricId, state.semanticVersion());
+            requireScope(result, state, "run_certified_query");
+            if (!state.recordCertified(result)) {
+                return null;
+            }
+            metrics.increment("ask.engine.java.preflight.certified");
+            return state.buildAnswer(prepared.originalQuestion(), prepared.conversationId());
+        } catch (RuntimeException ex) {
+            LOG.info("Java 发布指标确定性预匹配失败，继续模型规划：{}", safeMessage(ex));
+            return null;
+        }
+    }
+
+    /**
+     * 已发布样例问题/指标标准问法 exact-match 后直接锁定该指标，避免用户问法本身命中标准样例时
+     * 还要靠模型自由选择认证或探索路径。
+     */
+    private static String metricIdForExactSample(SemanticCatalog view, String question) {
+        if (view == null || question == null || question.isBlank()) {
+            return null;
+        }
+        String normalized = question.trim();
+        List<SemanticCatalog.Metric> metrics = view.metrics();
+        if (metrics == null) {
+            return null;
+        }
+        for (SemanticCatalog.Metric metric : metrics) {
+            if (metric.sampleQuestions() != null) {
+                for (String sample : metric.sampleQuestions()) {
+                    if (sample != null && normalized.equals(sample.trim())) {
+                        return metric.id();
+                    }
+                }
+            }
+            if (metric.examples() != null) {
+                for (SemanticCatalog.Example example : metric.examples()) {
+                    if (example != null && example.question() != null
+                            && normalized.equals(example.question().trim())) {
+                        return metric.id();
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private void recordAnswerMetrics(AskFlowState state, Map<String, Object> answer) {
+        metrics.increment("ask.engine.java.answers");
+        metrics.increment("ask.engine.java.kind." + String.valueOf(answer.get("kind")));
+        if (!state.toolErrors().isEmpty()) {
+            metrics.increment("ask.engine.java.tool_errors");
+        }
+    }
+
+    private Map<String, Object> invokeTool(AskLlmClient.ToolCall call, AskFlowState state) {
+        long started = System.nanoTime();
+        String toolName = call.name() == null ? "" : call.name();
+        try {
+            JsonNode args = parseArguments(call.arguments());
+            Map<String, Object> result = dispatch(toolName, args, state);
+            metrics.increment("ask.engine.java.tool." + toolName);
+            return result;
+        } catch (ToolFailure ex) {
+            LOG.info("Java 问数工具调用被拒绝：tool={}, code={}, message={}",
+                    toolName, ex.code, ex.getMessage());
+            state.recordToolError(toolName, ex.code, ex.getMessage(), ex.retryable);
+            return AskFlowState.toolError(ex.code, ex.getMessage(), ex.retryable);
+        } catch (IllegalArgumentException | NoSuchElementException ex) {
+            String message = safeMessage(ex);
+            LOG.info("Java 问数工具执行被拒绝：tool={}, message={}", toolName, message);
+            state.recordToolError(toolName, "TOOL_REJECTED", message, false);
+            return AskFlowState.toolError("TOOL_REJECTED", message, false);
+        } catch (RuntimeException ex) {
+            LOG.warn("Java 问数引擎工具执行异常：tool={}, durationMs={}",
+                    toolName, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), ex);
+            String message = toolName + " 调用失败";
+            state.recordToolError(toolName, "TOOL_FAILED", message, true);
+            return AskFlowState.toolError("TOOL_FAILED", message, true);
+        }
+    }
+
+    private Map<String, Object> dispatch(String toolName, JsonNode args, AskFlowState state) {
+        switch (toolName) {
+            case "get_published_catalog": {
+                return state.catalog() == null ? Map.of("metrics", List.of()) : state.catalog();
+            }
+            case "get_published_metric": {
+                String metricId = requiredText(args, "metric_id");
+                Map<String, Object> result = semantic.publishedMetric(metricId, state.semanticVersion());
+                requireScope(result, state, toolName);
+                return result;
+            }
+            case "get_published_example": {
+                String exampleId = requiredText(args, "example_id");
+                Map<String, Object> result = semantic.publishedExample(exampleId, state.semanticVersion());
+                requireScope(result, state, toolName);
+                return result;
+            }
+            case "compile_metric_sql": {
+                String question = requiredText(args, "question");
+                String metricId = effectiveMetricId(state, optionalText(args, "metric_id"));
+                Map<String, Object> result = askData.compilePublished(
+                        question, metricId, state.semanticVersion());
+                requireScope(result, state, toolName);
+                state.recordCompile(result);
+                return result;
+            }
+            case "run_certified_query": {
+                String question = requiredText(args, "question");
+                String metricId = effectiveMetricId(state, optionalText(args, "metric_id"));
+                Map<String, Object> result = askData.queryPublished(
+                        question, metricId, state.semanticVersion());
+                requireScope(result, state, toolName);
+                state.recordCertified(result);
+                return result;
+            }
+            case "search_ask_tables": {
+                String query = optionalText(args, "query");
+                Map<String, Object> result = explore.search(query);
+                requireScope(result, state, toolName);
+                state.mergeCandidates(extractCandidates(result));
+                return result;
+            }
+            case "describe_ask_table": {
+                String schema = requiredText(args, "schema_name");
+                String table = requiredText(args, "table");
+                requireSelectedTable(state, schema, table);
+                Map<String, Object> result = explore.table(schema, table);
+                requireScope(result, state, toolName);
+                return result;
+            }
+            case "run_readonly_sql": {
+                String sql = requiredText(args, "sql");
+                boolean finalQuery = optionalBoolean(args, "final");
+                requireSelectedTableInSql(state, sql);
+                Map<String, Object> result = explore.preview(sql);
+                requireScope(result, state, toolName);
+                state.recordSqlPreview(result, finalQuery);
+                return result;
+            }
+            case "respond": {
+                String kind = requiredText(args, "kind");
+                String conclusion = requiredText(args, "conclusion");
+                List<String> missing = stringList(args, "missing_fields");
+                try {
+                    state.recordResponse(kind, conclusion, missing);
+                } catch (IllegalArgumentException ex) {
+                    throw new ToolFailure("INVALID_RESPONSE_KIND", ex.getMessage(), false);
+                }
+                Map<String, Object> recorded = new LinkedHashMap<>();
+                recorded.put("recorded", true);
+                return recorded;
+            }
+            default:
+                throw new ToolFailure("UNKNOWN_TOOL", "未知工具：" + toolName, false);
+        }
+    }
+
+    private String effectiveMetricId(AskFlowState state, String requested) {
+        String selected = state.selectedMetricId();
+        if (selected != null) {
+            if (requested != null && !requested.isBlank() && !selected.equals(requested.trim())) {
+                throw new ToolFailure("SELECTED_METRIC_MISMATCH",
+                        "用户已选定指标 " + selected + "，不能改查其他指标", false);
+            }
+            return selected;
+        }
+        return requested == null || requested.isBlank() ? null : requested.trim();
+    }
+
+    private void requireSelectedTable(AskFlowState state, String schema, String table) {
+        Map<String, Object> selected = state.selectedTable();
+        if (selected == null) {
+            return;
+        }
+        String wantSchema = firstText(selected, "schema", "schemaName");
+        String wantTable = firstText(selected, "name", "table", "tableName");
+        if (wantTable.isBlank()) {
+            return;
+        }
+        boolean schemaOk = wantSchema.isBlank()
+                || wantSchema.equalsIgnoreCase(schema == null ? "" : schema.trim());
+        boolean tableOk = wantTable.equalsIgnoreCase(table == null ? "" : table.trim());
+        if (!schemaOk || !tableOk) {
+            throw new ToolFailure("SELECTED_TABLE_MISMATCH",
+                    "用户已选定表 " + wantSchema + "." + wantTable + "，不能改查其他表", false);
+        }
+    }
+
+    private void requireSelectedTableInSql(AskFlowState state, String sql) {
+        Map<String, Object> selected = state.selectedTable();
+        if (selected == null) {
+            return;
+        }
+        String wantSchema = firstText(selected, "schema", "schemaName")
+                .toLowerCase(Locale.ROOT);
+        String wantTable = firstText(selected, "name", "table", "tableName")
+                .toLowerCase(Locale.ROOT);
+        if (wantTable.isBlank()) {
+            return;
+        }
+        List<String> tables;
+        try {
+            Statement statement = CCJSqlParserUtil.parse(sql);
+            tables = new TablesNamesFinder().getTableList(statement);
+        } catch (Exception ex) {
+            throw new ToolFailure("SQL_UNPARSEABLE", "SQL 无法解析：" + safeMessage(ex), false);
+        }
+        for (String rawTable : tables) {
+            String raw = rawTable == null ? "" : rawTable.replace("\"", "").replace("`", "").trim();
+            int dot = raw.lastIndexOf('.');
+            String schema = dot > 0 ? raw.substring(0, dot) : "";
+            String table = dot > 0 ? raw.substring(dot + 1) : raw;
+            boolean schemaOk = wantSchema.isBlank() || schema.isBlank()
+                    || wantSchema.equalsIgnoreCase(schema);
+            boolean tableOk = wantTable.equalsIgnoreCase(table);
+            if (!schemaOk || !tableOk) {
+                throw new ToolFailure("SELECTED_TABLE_MISMATCH",
+                        "用户已选定表 " + wantSchema + "." + wantTable
+                                + "，SQL 不能引用其他表：" + raw, false);
+            }
+        }
+    }
+
+    private void requireScope(Map<String, Object> result, AskFlowState state, String toolName) {
+        if (result == null) {
+            throw new ToolFailure("EMPTY_RESULT", toolName + " 返回为空", false);
+        }
+        Object version = result.get("semanticVersion");
+        if (version != null && !String.valueOf(version).isBlank()
+                && !state.semanticVersion().equals(String.valueOf(version))) {
+            throw new ToolFailure("SCOPE_MISMATCH",
+                    toolName + " 返回的 semanticVersion 与锁定版本不一致", false);
+        }
+        Object tenant = result.get("tenantId");
+        if (tenant != null && !String.valueOf(tenant).isBlank()
+                && !state.tenantId().isBlank()
+                && !state.tenantId().equals(String.valueOf(tenant))) {
+            throw new ToolFailure("SCOPE_MISMATCH",
+                    toolName + " 返回的 tenantId 与锁定租户不一致", false);
+        }
+        Object datasource = result.get("datasourceId");
+        if (datasource instanceof Number number && state.datasourceId() > 0
+                && number.longValue() != state.datasourceId()) {
+            throw new ToolFailure("SCOPE_MISMATCH",
+                    toolName + " 返回的 datasourceId 与锁定数据源不一致", false);
+        }
+    }
+
+    private List<Map<String, Object>> extractCandidates(Map<String, Object> payload) {
+        if (payload == null) {
+            return List.of();
+        }
+        for (String key : List.of("tables", "candidateTables", "matchedTables",
+                "candidates", "results", "items", "hits")) {
+            Object value = payload.get(key);
+            if (value instanceof List<?> list) {
+                List<Map<String, Object>> out = new ArrayList<>();
+                for (Object item : list) {
+                    if (item instanceof Map<?, ?> map) {
+                        Map<String, Object> copy = new LinkedHashMap<>();
+                        for (Map.Entry<?, ?> entry : map.entrySet()) {
+                            copy.put(String.valueOf(entry.getKey()), entry.getValue());
+                        }
+                        out.add(copy);
+                    }
+                }
+                return out;
+            }
+        }
+        Object data = payload.get("data");
+        if (data instanceof Map<?, ?> map) {
+            Map<String, Object> copy = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                copy.put(String.valueOf(entry.getKey()), entry.getValue());
+            }
+            return extractCandidates(copy);
+        }
+        return List.of();
+    }
+
+    private JsonNode parseArguments(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return mapper.createObjectNode();
+        }
+        try {
+            JsonNode node = mapper.readTree(raw);
+            if (node == null || !node.isObject()) {
+                throw new ToolFailure("INVALID_ARGUMENTS", "工具参数必须是 JSON 对象", false);
+            }
+            return node;
+        } catch (ToolFailure ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new ToolFailure("INVALID_ARGUMENTS", "工具参数不是合法 JSON", true);
+        }
+    }
+
+    private static String requiredText(JsonNode args, String field) {
+        String value = optionalText(args, field);
+        if (value.isBlank()) {
+            throw new ToolFailure("INVALID_ARGUMENTS", "缺少必填参数：" + field, true);
+        }
+        return value;
+    }
+
+    private static String optionalText(JsonNode args, String field) {
+        JsonNode value = args == null ? null : args.get(field);
+        if (value == null || value.isNull()) {
+            return "";
+        }
+        String text = value.isTextual() ? value.asText() : value.asText("");
+        return text == null ? "" : text.trim();
+    }
+
+    private static boolean optionalBoolean(JsonNode args, String field) {
+        JsonNode value = args == null ? null : args.get(field);
+        if (value == null || value.isNull()) {
+            return false;
+        }
+        if (value.isBoolean()) {
+            return value.asBoolean();
+        }
+        return "true".equalsIgnoreCase(value.asText("").trim());
+    }
+
+    private static List<String> stringList(JsonNode args, String field) {
+        JsonNode value = args == null ? null : args.get(field);
+        if (value == null || value.isNull()) {
+            return List.of();
+        }
+        if (!value.isArray()) {
+            return List.of(String.valueOf(value.asText("")).trim());
+        }
+        List<String> out = new ArrayList<>();
+        for (JsonNode item : value) {
+            String text = item == null || item.isNull() ? "" : item.asText("").trim();
+            if (!text.isBlank()) {
+                out.add(text);
+            }
+        }
+        return out;
+    }
+
+    private static String firstText(Map<String, Object> map, String... keys) {
+        for (String key : keys) {
+            Object value = map.get(key);
+            if (value != null && !String.valueOf(value).isBlank()) {
+                return String.valueOf(value);
+            }
+        }
+        return "";
+    }
+
+    private String buildUserPrompt(AskConversationService.Prepared prepared) {
+        String original = prepared.originalQuestion() == null
+                ? prepared.question() : prepared.originalQuestion();
+        StringBuilder prompt = new StringBuilder("当前问题：").append(original);
+        if (prepared.question() != null && !prepared.question().isBlank()
+                && !prepared.question().trim().equals(original.trim())) {
+            prompt.append("\n结合上下文后的问题：").append(prepared.question());
+        }
+        List<AskConversationService.AskHistoryItem> history = prepared.history();
+        if (history != null && !history.isEmpty()) {
+            prompt.append("\n会话历史：");
+            int from = Math.max(0, history.size() - 8);
+            for (int i = from; i < history.size(); i++) {
+                AskConversationService.AskHistoryItem item = history.get(i);
+                if (item == null) {
+                    continue;
+                }
+                String role = "user".equals(String.valueOf(item.role())) ? "用户" : "助手";
+                String text = item.text() == null ? "" : item.text().trim();
+                List<String> extra = new ArrayList<>();
+                if (item.metricId() != null && !item.metricId().isBlank()) {
+                    extra.add("指标 " + item.metricId());
+                }
+                if (item.period() != null && !item.period().isBlank()) {
+                    extra.add("期次 " + item.period());
+                }
+                if (item.table() != null && !item.table().isBlank()) {
+                    extra.add("表 " + item.table());
+                }
+                if (!text.isEmpty()) {
+                    prompt.append("\n- ").append(role).append("：").append(text);
+                    if (!extra.isEmpty()) {
+                        prompt.append("（").append(String.join("，", extra)).append("）");
+                    }
+                }
+            }
+        }
+        if (prepared.selectedMetricId() != null && !prepared.selectedMetricId().isBlank()) {
+            prompt.append("\n用户已选定指标：").append(prepared.selectedMetricId())
+                    .append("。请只按该已发布口径做认证查询。");
+        }
+        Map<String, Object> selectedTable = prepared.selectedTable();
+        if (selectedTable != null) {
+            String schema = firstText(selectedTable, "schema", "schemaName");
+            String name = firstText(selectedTable, "name", "table", "tableName");
+            if (!schema.isBlank() && !name.isBlank()) {
+                prompt.append("\n用户已选定表：").append(schema).append(".").append(name)
+                        .append("。请只查询这张表，不要改选其他表。");
+            }
+        }
+        return prompt.toString();
+    }
+
+    private String json(Object value) {
+        try {
+            return mapper.writeValueAsString(value);
+        } catch (Exception ex) {
+            return "{\"error\":{\"code\":\"SERIALIZATION_FAILED\",\"message\":\"工具结果无法序列化\",\"retryable\":false}}";
+        }
+    }
+
+    private static Map<String, Object> message(String role, String content) {
+        Map<String, Object> message = new LinkedHashMap<>();
+        message.put("role", role);
+        message.put("content", content);
+        return message;
+    }
+
+    private static Map<String, String> stage(String stage, String message) {
+        Map<String, String> event = new LinkedHashMap<>();
+        event.put("stage", stage);
+        event.put("message", message);
+        return event;
+    }
+
+    private static String safeMessage(Throwable ex) {
+        String message = ex.getMessage();
+        if (message == null || message.isBlank()) {
+            message = ex.getClass().getSimpleName();
+        }
+        return message.length() > 500 ? message.substring(0, 500) : message;
+    }
+
+    private static String loadSystemPrompt() {
+        try (InputStream in = AskAgent.class.getResourceAsStream("/prompts/ask-agent-system.txt")) {
+            if (in == null) {
+                throw new IllegalStateException("缺少 Java 问数引擎提示词资源");
+            }
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8).trim();
+        } catch (IOException ex) {
+            throw new IllegalStateException("加载 Java 问数引擎提示词失败", ex);
+        }
+    }
+
+    private static final class ToolFailure extends RuntimeException {
+        private final String code;
+        private final boolean retryable;
+
+        private ToolFailure(String code, String message, boolean retryable) {
+            super(message);
+            this.code = code;
+            this.retryable = retryable;
+        }
+    }
+}

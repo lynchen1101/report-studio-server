@@ -91,6 +91,24 @@
         </dependency>
     </dependencies>
 
+    <profiles>
+        <profile>
+            <id>hwy</id>
+            <properties>
+                <spring.profiles.active>hwy</spring.profiles.active>
+            </properties>
+        </profile>
+        <profile>
+            <id>local</id>
+            <properties>
+                <spring.profiles.active>local</spring.profiles.active>
+            </properties>
+            <activation>
+                <activeByDefault>true</activeByDefault>
+            </activation>
+        </profile>
+    </profiles>
+
     <build>
         <plugins>
             <plugin>

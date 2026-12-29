@@ -22,6 +22,7 @@ import com.reportstudio.template.CellFormula;
 import com.reportstudio.template.TemplateExpander;
 import com.reportstudio.template.TemplateValidator;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -115,10 +116,12 @@ public class ReportService {
         reports.restore(id);
     }
 
+    @Transactional
     public void purge(long id) {
         if (reports.findById(id).isEmpty()) {
             throw new NoSuchElementException("报表不存在");
         }
+        deleteReportDatasets(id);
         reports.purge(id);
     }
 
@@ -197,9 +200,20 @@ public class ReportService {
         return get(id);
     }
 
+    @Transactional
     public void delete(long id) {
         get(id);
+        deleteReportDatasets(id);
         reports.delete(id);
+    }
+
+    private void deleteReportDatasets(long reportId) {
+        for (Dataset dataset : datasets.listForReport(reportId)) {
+            datasets.unlink(reportId, dataset.id());
+            if (datasets.linkCount(dataset.id()) == 0) {
+                datasets.delete(dataset.id());
+            }
+        }
     }
 
     public PreviewResult preview(long id, Map<String, String> params) {
