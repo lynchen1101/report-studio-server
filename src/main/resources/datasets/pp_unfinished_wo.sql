@@ -59,7 +59,8 @@ order_stat as (
     o.planned_end_date < current_timestamp as is_overdue,
     coalesce(c.issued_quantity, 0) > 0 as fed,
     o.planned_end_date::date between date_trunc('week', current_date)::date
-      and date_trunc('week', current_date)::date + 6 as is_this_week
+      and date_trunc('week', current_date)::date + 6 as is_this_week,
+    ((o.planned_end_date::date - date_trunc('week', current_date)::date) / 7)::int as week_offset
   from open_orders o
   left join component_stat c on c.production_order_no = o.production_order_no
 ),
@@ -103,7 +104,16 @@ matrix_agg as (
     count(*) filter (where is_overdue)::numeric as overdue_count,
     count(*) filter (where completed_quantity > 0)::numeric as partial_count,
     count(*) filter (where fed)::numeric as fed_count,
-    count(*) filter (where not fed)::numeric as unfed_count
+    count(*) filter (where not fed)::numeric as unfed_count,
+    count(*) filter (where week_offset = 0 and completed_quantity > 0)::numeric as w0_partial,
+    count(*) filter (where week_offset = 0 and fed)::numeric as w0_fed,
+    count(*) filter (where week_offset = 0 and not fed)::numeric as w0_unfed,
+    count(*) filter (where week_offset = 1 and completed_quantity > 0)::numeric as w1_partial,
+    count(*) filter (where week_offset = 1 and fed)::numeric as w1_fed,
+    count(*) filter (where week_offset = 1 and not fed)::numeric as w1_unfed,
+    count(*) filter (where week_offset = 2 and completed_quantity > 0)::numeric as w2_partial,
+    count(*) filter (where week_offset = 2 and fed)::numeric as w2_fed,
+    count(*) filter (where week_offset = 2 and not fed)::numeric as w2_unfed
   from order_stat
   group by supply_unit_code
 ),
@@ -120,7 +130,16 @@ matrix_total as (
     (select count(*)::numeric from order_stat where is_overdue) as overdue_count,
     (select count(*)::numeric from order_stat where completed_quantity > 0) as partial_count,
     (select count(*)::numeric from order_stat where fed) as fed_count,
-    (select count(*)::numeric from order_stat where not fed) as unfed_count
+    (select count(*)::numeric from order_stat where not fed) as unfed_count,
+    (select count(*)::numeric from order_stat where week_offset = 0 and completed_quantity > 0) as w0_partial,
+    (select count(*)::numeric from order_stat where week_offset = 0 and fed) as w0_fed,
+    (select count(*)::numeric from order_stat where week_offset = 0 and not fed) as w0_unfed,
+    (select count(*)::numeric from order_stat where week_offset = 1 and completed_quantity > 0) as w1_partial,
+    (select count(*)::numeric from order_stat where week_offset = 1 and fed) as w1_fed,
+    (select count(*)::numeric from order_stat where week_offset = 1 and not fed) as w1_unfed,
+    (select count(*)::numeric from order_stat where week_offset = 2 and completed_quantity > 0) as w2_partial,
+    (select count(*)::numeric from order_stat where week_offset = 2 and fed) as w2_fed,
+    (select count(*)::numeric from order_stat where week_offset = 2 and not fed) as w2_unfed
 )
 select grain, series_key, bucket_key, sort_no, metric_num, metric_num2, metric_text, attrs
 from (
@@ -173,7 +192,16 @@ from (
            'overdueTotal', m.overdue_count,
            'partial', m.partial_count,
            'fed', m.fed_count,
-           'unfed', m.unfed_count
+           'unfed', m.unfed_count,
+           'w0Partial', m.w0_partial,
+           'w0Fed', m.w0_fed,
+           'w0Unfed', m.w0_unfed,
+           'w1Partial', m.w1_partial,
+           'w1Fed', m.w1_fed,
+           'w1Unfed', m.w1_unfed,
+           'w2Partial', m.w2_partial,
+           'w2Fed', m.w2_fed,
+           'w2Unfed', m.w2_unfed
          )
   from matrix_rows m
   union all
@@ -188,7 +216,16 @@ from (
            'overdueTotal', t.overdue_count,
            'partial', t.partial_count,
            'fed', t.fed_count,
-           'unfed', t.unfed_count
+           'unfed', t.unfed_count,
+           'w0Partial', t.w0_partial,
+           'w0Fed', t.w0_fed,
+           'w0Unfed', t.w0_unfed,
+           'w1Partial', t.w1_partial,
+           'w1Fed', t.w1_fed,
+           'w1Unfed', t.w1_unfed,
+           'w2Partial', t.w2_partial,
+           'w2Fed', t.w2_fed,
+           'w2Unfed', t.w2_unfed
          )
   from matrix_total t
 ) result

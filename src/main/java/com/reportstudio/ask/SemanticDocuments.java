@@ -151,6 +151,28 @@ final class SemanticDocuments {
         }
         boolean termsOk = glossary.path("terms").isArray() && glossary.path("terms").size() > 0;
         checks.add(check("terms", termsOk, "至少需要 1 条术语"));
+        int termCount = glossary.path("terms").isArray() ? glossary.path("terms").size() : 0;
+        int boundTermCount = 0;
+        boolean termBindingsOk = true;
+        String termBindingMessage = "";
+        for (JsonNode term : glossary.path("terms")) {
+            String metricId = term.path("metricId").asText("").trim();
+            if (!metricId.isBlank()) {
+                boundTermCount++;
+                if (!metricIds.contains(metricId)) {
+                    termBindingsOk = false;
+                    termBindingMessage = "术语「" + term.path("term").asText("") + "」绑定到不存在的指标：" + metricId;
+                    break;
+                }
+            }
+        }
+        if (termBindingsOk) {
+            termBindingMessage = "已绑定 " + boundTermCount + " / " + termCount + " 条术语";
+            if (boundTermCount == 0 && termCount > 0) {
+                termBindingMessage += "；未绑定术语不会参与指标匹配";
+            }
+        }
+        checks.add(check("termMetricBindings", termBindingsOk, termBindingMessage));
 
         Map<String, String> phraseOwner = new LinkedHashMap<>();
         boolean aliasOk = true;
@@ -268,8 +290,9 @@ final class SemanticDocuments {
         table.put("tenantColumn", raw.path("tenantColumn").asText("tenant_id"));
         String defaultPeriod = switch (periodKind) {
             case "snapshot" -> "period_code";
-            case "planning", "date-range" -> name.contains("jit_dun_demand") ? "jit_period_code" : "planning_period_code";
-            default -> raw.path("periodColumn").asText("");
+            case "planning" -> name.contains("jit_dun_demand") ? "jit_period_code" : "planning_period_code";
+            case "date-range" -> name.contains("jit_dun_demand") ? "jit_period_code" : "";
+            default -> "";
         };
         table.put("periodColumn", raw.path("periodColumn").asText(defaultPeriod));
         table.put("snapshotColumn", raw.path("snapshotColumn").asText("snapshot".equals(periodKind) ? "period_code" : ""));

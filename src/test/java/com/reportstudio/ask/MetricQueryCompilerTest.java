@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.reportstudio.sql.SqlGuard;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MetricQueryCompilerTest {
@@ -54,5 +56,32 @@ class MetricQueryCompilerTest {
         SqlGuard.validate(query.sql());
         assertTrue(query.sql().contains("stg_sales_order"));
         assertTrue(query.sql().contains("row_count"));
+    }
+
+    @Test
+    void urgentSqlReadsTheCurrentPlanningDetailSourceDirectly() {
+        AskIntent intent = parser.parse("本月紧急计划数量是多少？");
+        assertEquals("urgent_qty", intent.metricId());
+        CompiledQuery query = compiler.compile(intent, null);
+        String checked = SqlGuard.validateForAsk(query.sql());
+        assertTrue(checked.contains("themetis_data.scp_jit_planning_details_current_out"));
+        assertTrue(checked.contains("count(distinct planner)"));
+        assertTrue(checked.contains("pickupname"));
+        assertFalse(checked.contains("themetis_report.mpo_urgent_qty"));
+        assertEquals("12月", query.params().get("month_label"));
+        assertEquals("2026-12-01", query.params().get("start_date"));
+        assertEquals("2026-12-31", query.params().get("end_date"));
+    }
+
+    @Test
+    void mpsBalanceSqlUsesTheMigratedDataSchema() {
+        AskIntent intent = parser.parse("本期MPS供需平衡怎么样？");
+        assertEquals("mps_balance", intent.metricId());
+        CompiledQuery query = compiler.compile(intent, null);
+        String checked = SqlGuard.validateForAsk(query.sql());
+        assertTrue(checked.contains("themetis_data.mps_operation_balance_project"));
+        assertFalse(checked.contains("themetis_report.mps_operation_balance_project"));
+        assertTrue(compiler.latestPeriodSql("mps_balance")
+                .contains("themetis_data.mps_operation_balance_project"));
     }
 }

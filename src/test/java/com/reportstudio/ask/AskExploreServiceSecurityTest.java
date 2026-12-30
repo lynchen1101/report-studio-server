@@ -127,6 +127,60 @@ class AskExploreServiceSecurityTest {
                 () -> service.preview("SELECT * FROM pg_catalog.pg_class"));
     }
 
+    @Test
+    void usesConfiguredTenantColumnFromMetadataTables() {
+        Map<String, Object> catalog = catalog();
+        @SuppressWarnings("unchecked")
+        Map<String, Object> metadata = (Map<String, Object>) catalog.get("metadata");
+        metadata.put("tables", List.of(Map.of(
+                "schema", "dwd",
+                "name", "t",
+                "tenantColumn", "org_id",
+                "periodColumn", "",
+                "snapshotColumn", "",
+                "periodKind", "date-range",
+                "sensitiveColumns", List.of()
+        )));
+        when(semantic.publishedCatalog("3.0.7")).thenReturn(catalog);
+
+        Map<String, Object> preview = service.preview("SELECT * FROM dwd.t WHERE org_id = 't1' LIMIT 5");
+
+        assertNotNull(preview.get("previewId"));
+        assertThrows(IllegalArgumentException.class,
+                () -> service.preview("SELECT * FROM dwd.t WHERE tenant_id = 't1' LIMIT 5"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void filtersSensitiveColumnsConfiguredInMetadataTables() {
+        Map<String, Object> catalog = catalog();
+        Map<String, Object> metadata = (Map<String, Object>) catalog.get("metadata");
+        metadata.put("tables", List.of(Map.of(
+                "schema", "dwd",
+                "name", "free_table",
+                "tenantColumn", "",
+                "periodColumn", "",
+                "snapshotColumn", "",
+                "periodKind", "date-range",
+                "sensitiveColumns", List.of("secret")
+        )));
+        when(semantic.publishedCatalog("3.0.7")).thenReturn(catalog);
+        when(queryService.query(anyString(), anyString(), anyString(), anyString(), anyString(), anyMap(), anyInt()))
+                .thenReturn(new QueryResult(
+                        List.of("tenant_id", "amount", "secret"),
+                        List.of(Map.of("tenant_id", "t1", "amount", 3, "secret", "hidden")),
+                        false
+                ));
+
+        Map<String, Object> result = service.query(
+                "SELECT tenant_id, amount, secret FROM dwd.free_table LIMIT 5", Map.of());
+
+        assertEquals(List.of("tenant_id", "amount"), result.get("columns"));
+        assertEquals(1, result.get("rowCount"));
+        Map<String, Object> row = ((List<Map<String, Object>>) result.get("rows")).get(0);
+        assertEquals(false, row.containsKey("secret"));
+    }
+
     private static Map<String, Object> catalog() {
         Map<String, Object> metadata = new LinkedHashMap<>();
         metadata.put("defaultDatasourceId", 2);

@@ -48,6 +48,7 @@ public final class AskFlowState {
     private Map<String, Object> catalog;
     private final List<Map<String, Object>> candidates = new ArrayList<>();
     private final List<Map<String, Object>> toolErrors = new ArrayList<>();
+    private final Set<String> skills = new LinkedHashSet<>();
     private String lastAssistantText = "";
     private boolean fatal;
 
@@ -116,6 +117,16 @@ public final class AskFlowState {
 
     public List<Map<String, Object>> toolErrors() {
         return List.copyOf(toolErrors);
+    }
+
+    public List<String> skills() {
+        return List.copyOf(skills);
+    }
+
+    public void recordSkill(String name) {
+        if (name != null && !name.isBlank()) {
+            skills.add(name.trim());
+        }
     }
 
     public Map<String, Object> catalog() {
@@ -250,6 +261,15 @@ public final class AskFlowState {
                 candidates.add(new LinkedHashMap<>(item));
             }
         }
+        candidates.sort((left, right) -> Integer.compare(scoreOf(right), scoreOf(left)));
+        if (candidates.size() > 8) {
+            candidates.subList(8, candidates.size()).clear();
+        }
+    }
+
+    private static int scoreOf(Map<String, Object> candidate) {
+        Object score = candidate.get("score");
+        return score instanceof Number number ? number.intValue() : 0;
     }
 
     private static String candidateKey(Map<String, Object> candidate) {
@@ -279,14 +299,19 @@ public final class AskFlowState {
      * 把状态机的唯一终态转换为现有 /api/ask 的扁平回答契约。
      */
     public Map<String, Object> buildAnswer(String question, String conversationId) {
+        Map<String, Object> answer;
         if (terminal == null) {
-            return buildUnresolved(question, conversationId);
+            answer = buildUnresolved(question, conversationId);
+        } else {
+            answer = switch (terminal) {
+                case CERTIFIED -> buildCertified(question, conversationId);
+                case EXPLORATORY -> buildExploratory(question, conversationId);
+                case CLARIFICATION, CAPABILITY, NOT_FOUND, GENERAL -> buildResponse(question, conversationId);
+            };
         }
-        Map<String, Object> answer = switch (terminal) {
-            case CERTIFIED -> buildCertified(question, conversationId);
-            case EXPLORATORY -> buildExploratory(question, conversationId);
-            case CLARIFICATION, CAPABILITY, NOT_FOUND, GENERAL -> buildResponse(question, conversationId);
-        };
+        if (!skills.isEmpty()) {
+            answer.put("skills", List.copyOf(skills));
+        }
         return answer;
     }
 

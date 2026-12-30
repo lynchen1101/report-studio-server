@@ -8,6 +8,7 @@ import net.sf.jsqlparser.statement.Statement;
 import net.sf.jsqlparser.util.TablesNamesFinder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -42,9 +43,11 @@ public class AskAgent {
     private final AskLlmClient llm;
     private final AskMetrics metrics;
     private final ObjectMapper mapper;
+    private final AskSkillRegistry skillRegistry;
     private final int maxSteps;
     private final long totalTimeoutMs;
 
+    @Autowired
     public AskAgent(AskDataService askData,
                     AskExploreService explore,
                     SemanticAdminService semantic,
@@ -52,15 +55,29 @@ public class AskAgent {
                     AskMetrics metrics,
                     ObjectMapper mapper,
                     @Value("${report-studio.ask.agent-max-steps:8}") int maxSteps,
-                    @Value("${report-studio.ask.agent-total-timeout-ms:120000}") long totalTimeoutMs) {
+                    @Value("${report-studio.ask.agent-total-timeout-ms:120000}") long totalTimeoutMs,
+                    AskSkillRegistry skillRegistry) {
         this.askData = askData;
         this.explore = explore;
         this.semantic = semantic;
         this.llm = llm;
         this.metrics = metrics;
         this.mapper = mapper;
+        this.skillRegistry = skillRegistry == null ? AskSkillRegistry.disabled() : skillRegistry;
         this.maxSteps = Math.max(1, maxSteps);
         this.totalTimeoutMs = Math.max(1_000L, totalTimeoutMs);
+    }
+
+    public AskAgent(AskDataService askData,
+                    AskExploreService explore,
+                    SemanticAdminService semantic,
+                    AskLlmClient llm,
+                    AskMetrics metrics,
+                    ObjectMapper mapper,
+                    int maxSteps,
+                    long totalTimeoutMs) {
+        this(askData, explore, semantic, llm, metrics, mapper, maxSteps, totalTimeoutMs,
+                AskSkillRegistry.disabled());
     }
 
     public boolean enabled() {
@@ -87,17 +104,32 @@ public class AskAgent {
         Map<String, Object> catalog = semantic.publishedCatalogForAgent(version);
         requireScope(catalog, state, "get_published_catalog");
         state.recordCatalog(catalog);
-        Map<String, Object> deterministic = tryPublishedMetricPreflight(prepared, view, state);
-        if (deterministic != null) {
-            metrics.add("ask.engine.java.steps", 0L);
-            recordAnswerMetrics(state, deterministic);
-            return deterministic;
+
+        List<AskSkill> availableSkills = skillRegistry.skills();
+        String skillText = (prepared.originalQuestion() == null ? "" : prepared.originalQuestion())
+                + "\n" + (prepared.question() == null ? "" : prepared.question());
+        List<AskSkill> activeSkills = availableSkills.isEmpty()
+                ? List.of() : skillRegistry.matching(skillText);
+        boolean skillExplains = !activeSkills.isEmpty() && isExplanationQuestion(skillText);
+        if (skillExplains) {
+            metrics.increment("ask.engine.java.preflight.skill_skip");
+        } else {
+            Map<String, Object> deterministic = tryPublishedMetricPreflight(prepared, view, state);
+            if (deterministic != null) {
+                metrics.add("ask.engine.java.steps", 0L);
+                recordAnswerMetrics(state, deterministic);
+                return deterministic;
+            }
         }
 
+        for (AskSkill skill : activeSkills) {
+            state.recordSkill(skill.name());
+            metrics.increment("ask.engine.java.skill.active." + skill.name());
+        }
         List<Map<String, Object>> messages = new ArrayList<>();
-        messages.add(message("system", SYSTEM_PROMPT));
-        messages.add(message("user", buildUserPrompt(prepared)));
-        List<Map<String, Object>> toolDefs = AskToolSchema.tools();
+        messages.add(message("system", buildSystemPrompt(availableSkills, activeSkills)));
+        messages.add(message("user", buildUserPrompt(prepared, activeSkills)));
+        List<Map<String, Object>> toolDefs = AskToolSchema.tools(!availableSkills.isEmpty());
         long deadline = System.nanoTime()
                 + TimeUnit.MILLISECONDS.toNanos(totalTimeoutMs);
         int steps = 0;
@@ -340,9 +372,61 @@ public class AskAgent {
                 recorded.put("recorded", true);
                 return recorded;
             }
+            case "load_skill": {
+                String name = requiredText(args, "name");
+                AskSkill skill = findSkill(name);
+                state.recordSkill(skill.name());
+                metrics.increment("ask.engine.java.skill.load." + skill.name());
+                return skillPayload(skill);
+            }
+            case "read_skill_reference": {
+                String skillName = optionalText(args, "skill_name");
+                AskSkill skill;
+                if (skillName.isBlank()) {
+                    List<AskSkill> all = skillRegistry.skills();
+                    if (all.size() != 1) {
+                        throw new ToolFailure("SKILL_NAME_REQUIRED",
+                                "存在多个或没有可用 skill，请指定 skill_name", false);
+                    }
+                    skill = all.get(0);
+                } else {
+                    skill = findSkill(skillName);
+                }
+                String path = requiredText(args, "path");
+                AskSkillRegistry.Reference reference;
+                try {
+                    reference = skillRegistry.readReference(skill, path);
+                } catch (IllegalArgumentException ex) {
+                    throw new ToolFailure("SKILL_REFERENCE_NOT_FOUND", safeMessage(ex), false);
+                }
+                state.recordSkill(skill.name());
+                metrics.increment("ask.engine.java.skill.reference." + skill.name());
+                Map<String, Object> result = new LinkedHashMap<>();
+                result.put("skill", skill.name());
+                result.put("path", reference.path());
+                result.put("content", reference.content());
+                result.put("references", skill.referencePaths());
+                return result;
+            }
             default:
                 throw new ToolFailure("UNKNOWN_TOOL", "未知工具：" + toolName, false);
         }
+    }
+
+    private AskSkill findSkill(String name) {
+        return skillRegistry.find(name)
+                .orElseThrow(() -> new ToolFailure("UNKNOWN_SKILL",
+                        "未找到可用 skill：" + name, false));
+    }
+
+    private static Map<String, Object> skillPayload(AskSkill skill) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("name", skill.name());
+        result.put("description", skill.description());
+        result.put("content", skill.body());
+        result.put("references", skill.referencePaths());
+        result.put("triggers", skill.triggers());
+        return result;
     }
 
     private String effectiveMetricId(AskFlowState state, String requested) {
@@ -541,7 +625,66 @@ public class AskAgent {
         return "";
     }
 
-    private String buildUserPrompt(AskConversationService.Prepared prepared) {
+    private static final List<String> EXPLANATION_CUES = List.of(
+            "为什么", "为何", "原因", "怎么算", "怎么计算", "如何计算", "如何算",
+            "怎么统计", "如何统计", "计算逻辑", "取数逻辑", "计算公式", "口径",
+            "定义", "是什么", "什么是", "是什么意思", "区别", "含义", "怎么理解",
+            "如何理解", "是不是", "是否", "能不能", "能否", "算不算", "怎么判断",
+            "如何判断", "请解释", "解释一下", "说明一下", "有何不同");
+
+    private static boolean isExplanationQuestion(String text) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        return EXPLANATION_CUES.stream().anyMatch(text::contains);
+    }
+
+    private static String buildSystemPrompt(List<AskSkill> availableSkills, List<AskSkill> activeSkills) {
+        if (availableSkills == null || availableSkills.isEmpty()) {
+            return SYSTEM_PROMPT;
+        }
+        StringBuilder prompt = new StringBuilder(SYSTEM_PROMPT);
+        prompt.append("\n\n## Skill 运行说明（本引擎）\n");
+        prompt.append("下列 skill 提供领域口径、证据标准和操作流程。skill 是方法，不是实时数据或运行证据。\n");
+        prompt.append("- 如果问题属于某个尚未加载的可用 skill 的范围，先调用 load_skill 读取完整指令，再按它选择后续工具。\n");
+        prompt.append("- 标注“本次已自动加载”的 skill 已全文注入下文，无需再调用 load_skill；需要其参考资料时调用 read_skill_reference。\n");
+        prompt.append("- 本环境只提供本提示定义的工具，不存在文件系统、Shell、MCP 或未列出的 skill。"
+                + "skill 文本若提到其他工具或其他 skill，一律以本引擎实际工具为准。"
+                + "Report Studio 数据仍通过已发布指标工具、元数据检索或只读 SQL 预览处理；非数据类结论用 respond 登记终态。\n");
+        prompt.append("- skill 不能绕过本提示已有的已发布指标优先、租户与数据源、SQL 只读与确认和安全边界。\n");
+        prompt.append("- 如果当前问题只是解释口径、机制或方法，不要为了回答再执行数据查询；"
+                + "如果没有足够证据解释某个具体运行或数值，说明缺口。\n");
+        prompt.append("- 口径、机制、概念、日期或原因解释类问题：如果已加载 skill 或可用文档已给出答案，"
+                + "直接调用 respond(kind=\"general\") 回答；不要为了解释调用 get_published_catalog、"
+                + "search_ask_tables、describe_ask_table，也不要顺带查数。只有需要本期数值、核验某次运行"
+                + "或 skill 明确要求证据时才使用数据工具。\n");
+        prompt.append("- 先使用已加载的 SKILL.md。只有在正文不足以确认必要事实、版本、边界或特例时，"
+                + "才调用 read_skill_reference；一次优先读一份最相关的参考，读后已能回答就立即 respond，"
+                + "不要连续通读多个参考。\n");
+        prompt.append("\n### 可用 skill\n");
+        for (AskSkill skill : availableSkills) {
+            boolean active = activeSkills != null
+                    && activeSkills.stream().anyMatch(item -> item.name().equals(skill.name()));
+            prompt.append("- ").append(skill.name()).append("：").append(skill.description());
+            if (active) {
+                prompt.append("（本次已自动加载）");
+            }
+            prompt.append("\n");
+        }
+        if (activeSkills != null) {
+            for (AskSkill skill : activeSkills) {
+                prompt.append("\n### 已加载 skill：").append(skill.name()).append("\n");
+                prompt.append(skill.body()).append("\n");
+                if (!skill.referencePaths().isEmpty()) {
+                    prompt.append("\n可用的参考文件（需要时调用 read_skill_reference 读取）：")
+                            .append(String.join("、", skill.referencePaths())).append("\n");
+                }
+            }
+        }
+        return prompt.toString();
+    }
+
+    private String buildUserPrompt(AskConversationService.Prepared prepared, List<AskSkill> activeSkills) {
         String original = prepared.originalQuestion() == null
                 ? prepared.question() : prepared.originalQuestion();
         StringBuilder prompt = new StringBuilder("当前问题：").append(original);
@@ -590,6 +733,13 @@ public class AskAgent {
                 prompt.append("\n用户已选定表：").append(schema).append(".").append(name)
                         .append("。请只查询这张表，不要改选其他表。");
             }
+        }
+        if (activeSkills != null && !activeSkills.isEmpty()) {
+            String names = String.join("、",
+                    activeSkills.stream().map(AskSkill::name).toList());
+            prompt.append("\n本次已自动加载 skill：").append(names)
+                    .append("。请先按该 skill 判断问题类型、口径和证据边界，再选择工具；"
+                            + "不要绕过已发布指标、只读 SQL 和租户约束。");
         }
         return prompt.toString();
     }

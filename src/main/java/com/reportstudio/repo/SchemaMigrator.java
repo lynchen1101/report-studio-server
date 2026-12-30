@@ -201,24 +201,65 @@ public class SchemaMigrator {
                   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )
                 """);
-        Integer docs = jdbc.queryForObject("SELECT COUNT(*) FROM rs_ask_document", Integer.class);
-        if (docs == null || docs == 0) {
-            jdbc.update("""
-                    INSERT INTO rs_ask_document (id, title, tags, content, enabled)
-                    VALUES (?, ?, ?, ?, TRUE)
-                    """, "doc-w1-w9", "W1-W9 与 M1-M6", "计划桶,W1-W9,M1-M6",
-                    "W1-W9 是周计划桶，M1-M6 是月计划桶。两套口径不能相加。问计划需求时要先确认看周桶还是月桶。");
-            jdbc.update("""
-                    INSERT INTO rs_ask_document (id, title, tags, content, enabled)
-                    VALUES (?, ?, ?, ?, TRUE)
-                    """, "doc-kitting", "任务令时欠齐套率", "任务令,齐套率,时欠,欠齐套率",
-                    "任务令时欠齐套率目前没有已发布认证口径。探索查询前需要确认统计对象、分子分母、时间范围和拆分维度。常见分子是欠料任务令数或欠料数量，分母是任务令总数或需求数量。");
-            jdbc.update("""
-                    INSERT INTO rs_ask_document (id, title, tags, content, enabled)
-                    VALUES (?, ?, ?, ?, TRUE)
-                    """, "doc-ask-sql", "探索 SQL 确认", "探索查询,SQL确认",
-                    "语义层未覆盖的问题会先生成只读 SQL。页面展示 SQL 后，需要确认才会真正查询。已发布指标仍按认证口径直接查询。");
+        String[][] seeds = {
+                {"doc-w1-w9", "W1-W9 与 M1-M6", "计划桶,W1-W9,M1-M6",
+                        "W1-W9 是周计划桶，M1-M6 是月计划桶。两套口径不能相加。问计划需求时要先确认看周桶还是月桶。"},
+                {"doc-kitting", "齐套运营看板指标口径", "任务令,齐套率,时欠,欠齐套率,齐套运营看板,缺料量,工单量",
+                        "齐套运营看板的数据源为 themetis_erp.erp_production_order 和 erp_production_order_component。"
+                                + "工单量 = sum(product_quantity)。每个工单先取有效物料行 min(issued_quantity / required_quantity)，"
+                                + "比例限制在 0 到 1，required_quantity <= 0 按已满足处理；"
+                                + "单工单缺料量 = (1 - 该比例) * product_quantity，总缺料量 = sum(单工单缺料量)。"
+                                + "数量加权齐套率 = sum(该比例 * product_quantity) / sum(product_quantity)。"
+                                + "任务令时欠齐套率 = 缺料量 / 工单量 = 1 - 数量加权齐套率。"},
+                {"doc-ask-sql", "探索 SQL 确认", "探索查询,SQL确认",
+                        "语义层未覆盖的问题会先生成只读 SQL。页面展示 SQL 后，需要确认才会真正查询。已发布指标仍按认证口径直接查询。"},
+                {"doc-unfinished-open", "未完工工单份数", "未完工工单分析看板,未完工工单份数,工单数,统计口径,怎么计算",
+                        "未完工工单份数 = themetis_erp.erp_production_order 中 order_status <> 'COMPLETED' 的工单记录数，即 count(*)。"
+                                + "筛选时先按 planned_end_date 所在日期范围过滤，再可按 supply_unit_code（工厂）、"
+                                + "production_order_type（工单类型）等条件过滤。它不是 product_quantity 求和；"
+                                + "completed_quantity = 0 只用于单独统计“过期未开工”，不是未完工工单的判定条件。"},
+                {"doc-process-unfinished", "未完工工单分析看板指标口径", "未完工工单分析看板,过期工单数,过期未开工,本周未完工,覆盖工厂数,过期时长,工单明细",
+                        "数据源：themetis_erp.erp_production_order、themetis_erp.erp_production_order_component。"
+                                + "未完工口径是 order_status <> 'COMPLETED'，开始/结束日期按 planned_end_date 筛选。"
+                                + "未完工工单份数 = 未完工工单记录数；过期工单数 = 未完工且 planned_end_date < 当前时间；"
+                                + "过期未开工 = 过期且 completed_quantity = 0；本周未完工 = 未完工且 planned_end_date 在当前周（周一至周日）；"
+                                + "覆盖工厂数 = 未完工工单的 distinct supply_unit_code 数量。"
+                                + "过期时长 = 当前日期 - planned_end_date，分 1-7、8-14、15-30、31-90、90天以上。"
+                                + "工单明细按 supply_unit_code 展示：未完工、已过期、部分完工（未完工且 completed_quantity > 0）、"
+                                + "已投料（有效物料行 issued_quantity 合计 > 0）、未投料（有效物料行 issued_quantity 合计 = 0）。"
+                                + "本周、W1（下周）、W2（下下周）按 planned_end_date 所属周次，分别统计部分完工、已投料、未投料数量。"},
+                {"doc-process-wip", "在制工单执行监控看板指标口径", "在制工单执行监控,在制工单条目数,制造数量合计,开工过期,完工过期,未到期数",
+                        "数据源：themetis_erp.erp_production_order、themetis_erp.erp_production_order_component。"
+                                + "在制工单条目数 = count(*)；制造数量合计 = sum(product_quantity)。"
+                                + "日均计划产出 = product_quantity / (计划完工日期 - 计划开工日期 + 1)。"
+                                + "开工过期：计划开工次日至计划完工当日，累计产出低于截至观察日应完成量时，"
+                                + "延期天数 = ceil(差异数量 / 日均计划产出)。"
+                                + "完工过期：超过计划完工日期且 completed_quantity < product_quantity 时，"
+                                + "延期天数 = ceil(未完成数量 / 日均计划产出)。"
+                                + "未到期数：在计划期间内完成的数量。工单执行矩阵按工厂、项目展示延期分档和未到期数。"}
+        };
+        for (String[] doc : seeds) {
+            Integer count = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM rs_ask_document WHERE id = ?", Integer.class, doc[0]);
+            if (count == null || count == 0) {
+                jdbc.update("""
+                        INSERT INTO rs_ask_document (id, title, tags, content, enabled)
+                        VALUES (?, ?, ?, ?, TRUE)
+                        """, doc[0], doc[1], doc[2], doc[3]);
+            }
         }
+        jdbc.update("""
+                UPDATE rs_ask_document
+                   SET title = ?, tags = ?, content = ?, updated_at = CURRENT_TIMESTAMP
+                 WHERE id = 'doc-kitting'
+                   AND content LIKE '任务令时欠齐套率目前没有%'
+                """, "齐套运营看板指标口径", "任务令,齐套率,时欠,欠齐套率,齐套运营看板,缺料量,工单量",
+                "齐套运营看板的数据源为 themetis_erp.erp_production_order 和 erp_production_order_component。"
+                        + "工单量 = sum(product_quantity)。每个工单先取有效物料行 min(issued_quantity / required_quantity)，"
+                        + "比例限制在 0 到 1，required_quantity <= 0 按已满足处理；"
+                        + "单工单缺料量 = (1 - 该比例) * product_quantity，总缺料量 = sum(单工单缺料量)。"
+                        + "数量加权齐套率 = sum(该比例 * product_quantity) / sum(product_quantity)。"
+                        + "任务令时欠齐套率 = 缺料量 / 工单量 = 1 - 数量加权齐套率。");
         jdbc.execute("""
                 CREATE TABLE IF NOT EXISTS rs_ask_retrieve_doc (
                   id VARCHAR(64) PRIMARY KEY,

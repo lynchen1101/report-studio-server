@@ -96,7 +96,7 @@ public class MetricQueryCompiler {
             case "commit_achieve_rate" ->
                     "select max(planning_period_code) as period from themetis_data.mrp_business_delivery_complete_rate";
             case "mps_balance" ->
-                    "select max(planning_period_code) as period from themetis_report.mps_operation_balance_project";
+                    "select max(planning_period_code) as period from themetis_data.mps_operation_balance_project";
             case "onhand_inventory" -> "select max(period_code) as period from themetis_data.stg_onhand_inventory";
             case "sales_order" -> "select max(period_code) as period from themetis_data.stg_sales_order";
             default -> null;
@@ -279,16 +279,49 @@ public class MetricQueryCompiler {
     private CompiledQuery urgent(AskIntent intent, Map<String, String> params, List<String> caveats) {
         String monthLabel = monthLabel(intent, params);
         params.put("month_label", monthLabel);
+        // 与报表数据集 #10（mpo_urgent_qty）的 month_stat 口径保持一致：
+        // 先按 pickupname 去重到“急单”，再按月统计急单数与计划员数。
+        // 直接从 themetis_data.scp_jit_planning_details_current_out 计算，不再依赖
+        // 不存在的预计算表 themetis_report.mpo_urgent_qty。
         String sql = """
+                with params as (
+                  select cast(:start_date as date) as start_d,
+                    cast(:end_date as date) as end_d,
+                    nullif(btrim(cast(:organization_code as text)), '') as org_code
+                ),
+                parsed as (
+                  select btrim(pickupname) as pickupname,
+                    to_date(left(btrim(createdate), 10), 'YYYY-MM-DD') as create_d,
+                    coalesce(nullif(btrim(planusername), ''), '未指定计划员') as planner,
+                    btrim(orgnum) as org_code
+                  from themetis_data.scp_jit_planning_details_current_out
+                  where pickupname is not null
+                    and btrim(pickupname) <> ''
+                    and createdate is not null
+                    and btrim(createdate) <> ''
+                    and left(btrim(createdate), 10) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+                ),
+                scoped as (
+                  select distinct p.pickupname, p.create_d, p.planner, p.org_code
+                  from parsed p
+                  cross join params x
+                  where p.create_d between x.start_d and x.end_d
+                    and (x.org_code is null or p.org_code = x.org_code)
+                ),
+                month_stat as (
+                  select to_char(create_d, 'FMMM') || '月' as bucket_key,
+                    date_trunc('month', create_d)::date as month_start,
+                    count(*)::numeric as metric_num,
+                    count(distinct planner)::numeric as metric_num2
+                  from scoped
+                  group by 1, 2
+                )
                 select bucket_key as month, metric_num as urgent_qty, metric_num2 as related_count
-                from themetis_report.mpo_urgent_qty
-                where grain = 'month_stat'
-                  and filter_start_date <= cast(:end_date as date)
-                  and filter_end_date >= cast(:start_date as date)
-                  and (cast(:month_label as text) is null or bucket_key = cast(:month_label as text))
-                  and (cast(:organization_code as text) is null or btrim(cast(:organization_code as text)) = '' or organization_code is null or organization_code = cast(:organization_code as text))
-                order by sort_no, bucket_key
+                from month_stat
+                where (cast(:month_label as text) is null or bucket_key = cast(:month_label as text))
+                order by month_start, bucket_key
                 """;
+        caveats.add("急单数量按 pickupname 去重后按月统计；related_count 为当月涉及的计划员数。");
         return new CompiledQuery(sql, params, caveats, "month", false);
     }
 
@@ -406,7 +439,7 @@ public class MetricQueryCompiler {
                 select project_code, planner_code, bk_qty_001 as material_count, bk_qty_002 as total_w4,
                   bk_qty_003 as w1, bk_qty_004 as w2, bk_qty_005 as w3, bk_qty_006 as w4,
                   peak_share, peak_ratio, empty_weeks, balance_rate, grade
-                from themetis_report.mps_operation_balance_project
+                from themetis_data.mps_operation_balance_project
                 where workbench_code = 'MASTER_PRODUCTION_SCHEDULE'
                   and (cast(:period as text) is null
                     or planning_period_code = cast(:period as text)

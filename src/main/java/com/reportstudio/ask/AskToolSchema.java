@@ -13,9 +13,14 @@ public final class AskToolSchema {
     }
 
     public static List<Map<String, Object>> tools() {
+        return tools(false);
+    }
+
+    public static List<Map<String, Object>> tools(boolean skillsEnabled) {
         List<Map<String, Object>> tools = new ArrayList<>();
         tools.add(tool("get_published_catalog",
-                "读取当前已发布语义目录，包含版本、指标、别名和术语。",
+                "读取当前已发布语义目录，包含版本、指标、别名和术语。用于数据查询或能力说明；"
+                        + "纯口径/机制解释且 skill 或文档已回答时无需调用。",
                 Map.of(), List.of()));
 
         tools.add(tool("get_published_metric",
@@ -39,7 +44,8 @@ public final class AskToolSchema {
                 metricQuestion, List.of("question")));
 
         tools.add(tool("search_ask_tables",
-                "按检索索引和关键词搜索问数可用的物理表，并返回相关文档、术语和已确认问句-SQL 样例。已屏蔽表不会返回。",
+                "按检索索引和关键词搜索问数可用的物理表，并返回相关文档、术语和已确认问句-SQL 样例。"
+                        + "已屏蔽表不会返回。用于具体数据或探索性取数；纯口径解释已有 skill/文档答案时不要调用。",
                 Map.of("query", text("检索关键词或用户问题")), List.of()));
 
         tools.add(tool("describe_ask_table",
@@ -67,6 +73,24 @@ public final class AskToolSchema {
         tools.add(tool("respond",
                 "登记非数据类终态结论：澄清、能力说明、无法回答或一般对话。数据类问题不要调用。",
                 respondProps, List.of("kind", "conclusion")));
+
+        if (skillsEnabled) {
+            tools.add(tool("load_skill",
+                    "读取一个已配置的专家 skill 的完整指令、适用范围和参考文件清单。"
+                            + "当问题属于某个可用 skill 的范围且该 skill 尚未自动加载时使用。"
+                            + "如果系统提示已标注该 skill 本次已自动加载，无需重复调用。",
+                    Map.of("name", text("skill 名称，例如 aps-plan-ask")),
+                    List.of("name")));
+
+            Map<String, Object> referenceProps = new LinkedHashMap<>();
+            referenceProps.put("skill_name", text("skill 名称；只有一个可用 skill 时可省略"));
+            referenceProps.put("path", text("参考文件路径，例如 references/03-engines.md"));
+            tools.add(tool("read_skill_reference",
+                    "读取已加载 skill 的参考文件。仅支持该 skill 的 references 目录下文件，路径可带 references/ 前缀。"
+                            + "只在已加载的 SKILL.md 不足以确认关键事实、版本或边界时使用；优先只读最相关的一份，"
+                            + "已足够回答就停止，不要通读全部参考。",
+                    referenceProps, List.of("path")));
+        }
         return List.copyOf(tools);
     }
 

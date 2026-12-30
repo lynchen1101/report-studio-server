@@ -12,6 +12,8 @@
 | `report-studio.ask.java-canary-percent` | `ASK_DATA_JAVA_CANARY_PERCENT` | `0` | 0–100；`engine=python` 时只把新会话按 `conversationId` 的 SHA-256 稳定分桶送入 Java，已有历史会话留 Python |
 | `report-studio.ask.agent-max-steps` | `ASK_DATA_AGENT_MAX_STEPS` | `8` | 单 turn 最大模型调用步数 |
 | `report-studio.ask.agent-total-timeout-ms` | `ASK_DATA_AGENT_TOTAL_TIMEOUT_MS` | `120000` | 单 turn 总时间预算 |
+| `report-studio.ask.skills-dir` | `ASK_DATA_SKILLS_DIR` | 空 | skill 根目录，多个目录用英文逗号分隔。Docker Compose 构建时把 `.claude/skills/aps-plan-ask` 放入镜像的 `/app/skills`，容器内默认为 `/app/skills` |
+| `report-studio.ask.skill-names` | `ASK_DATA_SKILL_NAMES` | `aps-plan-ask` | 允许加载的 skill 名称，逗号分隔；`*` 表示全部 |
 
 回滚：仓库内 `AskAgentClient` 路径仍保留，但 Compose 的 Python `agent` 服务已移除；
 需要重新启用旧 `report-studio-agent:26122501` 服务（或旧 compose 配置）并把 `ASK_DATA_ENGINE` 设为 `python`，或回滚到上一版 server 镜像。
@@ -27,7 +29,17 @@
   `CERTIFIED / EXPLORATORY / CLARIFICATION / CAPABILITY / NOT_FOUND / GENERAL`。
 - `AskToolSchema` 暴露 9 个与 Python 侧同名的工具：
   `get_published_catalog / get_published_metric / get_published_example / compile_metric_sql / run_certified_query / search_ask_tables / describe_ask_table / run_readonly_sql / respond`。
+- 配置了可用 skill 时，`AskToolSchema` 额外暴露 `load_skill / read_skill_reference`；未配置 skill 时保持原 9 个工具不变。
 - `AskLlmClient` 新支持 `tools` 与 `tool_calls`，与旧的单次 `LlmClient.complete` 分开；后者不用于主规划循环。
+
+## Skill 加载
+
+- `AskSkillRegistry` 扫描 `skills-dir` 下的 skill 目录或单个 skill 目录，读取 `SKILL.md` 的 YAML frontmatter：`name`、`description`、`metadata.triggers`，以及 `references/` 下的文本文件。结果缓存 30 秒；文件缺失或格式错误只记日志，不阻断问数服务。
+- 每轮请求把可用 skill 的名称和描述注入系统提示。如果问题命中某个 skill 的 `metadata.triggers`，把该 skill 的 `SKILL.md` 全文自动注入，并在响应 `skills` 字段记录实际使用的 skill。
+- 未自动命中的 skill 由模型调用 `load_skill` 按需读取；参考资料由 `read_skill_reference` 按路径读取。参考路径只能来自已加载 skill 的 `references/` 清单，拒绝 `..`、绝对路径和未加载 skill。
+- 口径、定义、机制、日期和原因解释类问题：如果已有 skill 或文档答案，提示模型直接用 `respond(kind="general")` 回答，不为了解释去查表或查数；有 active skill 时跳过“已发布指标确定性预检”，避免把解释类问题误当成认证取数。需要具体数值或核验运行时，已发布指标工具、只读 SQL 和确认流程仍是硬边界。
+- `skill` 只提供领域知识和方法，不提供运行事实。模型不能通过 skill 绕过租户/数据源、语义版本、SQL 护栏或只执行预览的约束。
+- Docker Compose 通过 `build.additional_contexts.skillctx` 把项目 `.claude/skills` 作为构建上下文，只把 `aps-plan-ask` 拷贝到镜像的 `/app/skills/aps-plan-ask`。这避免 Windows 宿主目录直接 bind mount 到容器时出现内容/编码不一致；更新 skill 后需要重新构建 server 镜像。
 
 ## 与 Python 状态机的差异
 
@@ -55,7 +67,9 @@
 
 新增：`ask.engine.java.calls`、`ask.engine.java.fallback`、`ask.engine.java.answers`、
 `ask.engine.java.kind.<kind>`、`ask.engine.java.steps`、`ask.engine.java.tool.<name>`、
-`ask.engine.java.tool_errors`、`ask.engine.canary.java`。
+`ask.engine.java.tool_errors`、`ask.engine.canary.java`；skill 相关有
+`ask.engine.java.skill.active.<name>`、`ask.engine.java.skill.load.<name>`、
+`ask.engine.java.skill.reference.<name>`、`ask.engine.java.preflight.skill_skip`。
 
 ## 评测接口
 
@@ -80,7 +94,12 @@ $env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-17.0.19.10-hotspot"
 
 当前全量测试覆盖状态机终态不可覆盖、工具循环、工具失败不落 general、
 已选指标/表硬约束、final SQL、最大步数、LLM 客户端重试/解析、对话服务接入与确定性回退、
-灰度稳定分桶与评测对比摘要。
+灰度稳定分桶与评测对比摘要；skill 相关覆盖目录发现/过滤、YAML 元数据与触发器、
+自动加载与按需加载、参考文件白名单、路径穿越拒绝、解释类问题跳过认证预检。
+
+本地构建与 skill 更新：在项目根目录执行 `docker compose build server`，然后执行
+`docker compose up -d --no-deps --force-recreate server`。skill 文件参与构建上下文，
+修改 `.claude/skills/aps-plan-ask` 后需要重新构建镜像。
 
 ## 下一步
 

@@ -81,8 +81,8 @@ public class AskRetrieveService {
         glossaryHits.sort((a, b) -> Integer.compare(scoreOf(b), scoreOf(a)));
         List<Map<String, Object>> tableHits = new ArrayList<>(tables.values());
         tableHits.sort((a, b) -> Integer.compare(scoreOf(b), scoreOf(a)));
-        if (tableHits.size() > 40) {
-            tableHits = new ArrayList<>(tableHits.subList(0, 40));
+        if (tableHits.size() > 20) {
+            tableHits = new ArrayList<>(tableHits.subList(0, 20));
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("query", question);

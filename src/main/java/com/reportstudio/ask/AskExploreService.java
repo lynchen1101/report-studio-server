@@ -190,8 +190,8 @@ public class AskExploreService {
             }
             return String.valueOf(a.get("schema")).compareTo(String.valueOf(b.get("schema")));
         });
-        if (hits.size() > 40) {
-            hits = new ArrayList<>(hits.subList(0, 40));
+        if (hits.size() > 20) {
+            hits = new ArrayList<>(hits.subList(0, 20));
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("semanticVersion", meta.version);
@@ -499,20 +499,21 @@ public class AskExploreService {
                 }
             }
         }
-        boolean requiresTenant = false;
+        Set<String> requiredTenantColumns = new LinkedHashSet<>();
         for (String raw : tables) {
             String normalized = raw.replace("\"", "").replace("`", "").toLowerCase(Locale.ROOT);
-            if (tenantTables.contains(normalized)) {
-                requiresTenant = true;
-                break;
-            }
             int dot = normalized.lastIndexOf('.');
-            if (dot >= 0 && tenantTables.contains(normalized.substring(dot + 1))) {
-                requiresTenant = true;
-                break;
+            String schemaName = dot >= 0 ? normalized.substring(0, dot) : "";
+            String tableName = dot >= 0 ? normalized.substring(dot + 1) : normalized;
+            String configured = meta.tenantColumn(schemaName, tableName);
+            if (configured != null && !configured.isBlank()) {
+                requiredTenantColumns.add(configured.toLowerCase(Locale.ROOT));
+            } else if (tenantTables.contains(normalized)
+                    || tenantTables.contains(tableName)) {
+                requiredTenantColumns.add("tenant_id");
             }
         }
-        if (!requiresTenant) {
+        if (requiredTenantColumns.isEmpty()) {
             return;
         }
         String tenantId = meta.tenantId == null ? "" : meta.tenantId.trim();
@@ -520,9 +521,12 @@ public class AskExploreService {
             throw new IllegalArgumentException("探索 SQL 缺少租户上下文");
         }
         String rendered = maskNonTenantStrings(statement.toString(), tenantId);
-        if (!tenantEqualsPattern(tenantId).matcher(rendered).find()
-                && !tenantEqualsReversedPattern(tenantId).matcher(rendered).find()) {
-            throw new IllegalArgumentException("探索 SQL 涉及带 tenant_id 的表，必须包含 tenant_id = 当前租户 的过滤条件");
+        for (String column : requiredTenantColumns) {
+            if (!tenantEqualsPattern(column, tenantId).matcher(rendered).find()
+                    && !tenantEqualsReversedPattern(column, tenantId).matcher(rendered).find()) {
+                throw new IllegalArgumentException("探索 SQL 涉及带 " + column + " 的表，必须包含 "
+                        + column + " = 当前租户 的过滤条件");
+            }
         }
     }
 
@@ -538,8 +542,8 @@ public class AskExploreService {
         }
     }
 
-    private static Pattern tenantEqualsPattern(String tenantId) {
-        String column = "(?:(?:[a-z_][a-z0-9_]*)\\.)?tenant_id";
+    private static Pattern tenantEqualsPattern(String tenantColumn, String tenantId) {
+        String column = "(?:(?:[a-z_][a-z0-9_]*)\\.)?" + Pattern.quote(tenantColumn);
         String value = "'?" + Pattern.quote(tenantId) + "'?";
         return Pattern.compile(
                 "(?is)(?:cast\\s*\\(\\s*)?" + column
@@ -547,8 +551,8 @@ public class AskExploreService {
         );
     }
 
-    private static Pattern tenantEqualsReversedPattern(String tenantId) {
-        String column = "(?:(?:[a-z_][a-z0-9_]*)\\.)?tenant_id";
+    private static Pattern tenantEqualsReversedPattern(String tenantColumn, String tenantId) {
+        String column = "(?:(?:[a-z_][a-z0-9_]*)\\.)?" + Pattern.quote(tenantColumn);
         String value = "'?" + Pattern.quote(tenantId) + "'?";
         return Pattern.compile(
                 "(?is)(?:cast\\s*\\(\\s*)?" + value
@@ -611,7 +615,34 @@ public class AskExploreService {
                 }
             }
         }
-        return new PublishedMeta(version, datasourceId, tenantId, blocked, pii);
+        Map<String, String> tenantColumns = new LinkedHashMap<>();
+        Object tablesRaw = metadata.get("tables");
+        if (tablesRaw instanceof List<?> tables) {
+            for (Object item : tables) {
+                if (!(item instanceof Map<?, ?> table)) {
+                    continue;
+                }
+                String schema = String.valueOf(table.get("schema") == null ? "" : table.get("schema")).trim().toLowerCase(Locale.ROOT);
+                String name = String.valueOf(table.get("name") == null ? "" : table.get("name")).trim().toLowerCase(Locale.ROOT);
+                if (name.isBlank()) {
+                    continue;
+                }
+                Object sensitiveRaw = table.get("sensitiveColumns");
+                if (sensitiveRaw instanceof List<?> list) {
+                    for (Object column : list) {
+                        if (column != null && !String.valueOf(column).isBlank()) {
+                            pii.add(String.valueOf(column).toLowerCase(Locale.ROOT));
+                        }
+                    }
+                }
+                String tenantColumn = String.valueOf(table.get("tenantColumn") == null ? "" : table.get("tenantColumn")).trim();
+                if (!tenantColumn.isBlank()) {
+                    tenantColumns.put(schema + "." + name, tenantColumn);
+                    tenantColumns.putIfAbsent(name, tenantColumn);
+                }
+            }
+        }
+        return new PublishedMeta(version, datasourceId, tenantId, blocked, pii, tenantColumns);
     }
 
     private static Set<String> blockedTables(Object blockedRaw, long datasourceId) {
@@ -946,7 +977,8 @@ public class AskExploreService {
             "我想", "做一个", "做一张", "图表", "画图"
     );
     private static final List<String> DOMAIN_FRAGMENTS = List.of(
-            "任务令", "齐套率", "欠齐套率", "时欠", "欠齐套", "齐套", "欠料", "缺料", "工单", "供需匹配"
+            "任务令", "齐套率", "欠齐套率", "时欠", "欠齐套", "齐套", "欠料", "缺料",
+            "未完工", "在制工单", "工单", "供需匹配"
     );
     private static final Set<String> GENERIC_WORDS = Set.of(
             "数量", "条数", "记录", "数据", "表", "the", "and", "for", "select", "from", "where"
@@ -972,13 +1004,28 @@ public class AskExploreService {
         }
     }
 
-    private record PublishedMeta(String version, long datasourceId, String tenantId, Set<String> blocked, Set<String> pii) {
+    private record PublishedMeta(String version, long datasourceId, String tenantId, Set<String> blocked,
+                                 Set<String> pii, Map<String, String> tenantColumns) {
         boolean blocked(String schema, String name) {
             return isBlocked(blocked, schema, name);
         }
 
         boolean pii(String column) {
             return column != null && pii.contains(column.toLowerCase(Locale.ROOT));
+        }
+
+        String tenantColumn(String schema, String table) {
+            String name = table == null ? "" : table.trim().toLowerCase(Locale.ROOT);
+            if (name.isBlank()) {
+                return null;
+            }
+            if (schema != null && !schema.isBlank()) {
+                String configured = tenantColumns.get(schema.trim().toLowerCase(Locale.ROOT) + "." + name);
+                if (configured != null) {
+                    return configured;
+                }
+            }
+            return tenantColumns.get(name);
         }
     }
 }

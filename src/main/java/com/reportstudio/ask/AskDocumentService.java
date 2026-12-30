@@ -134,7 +134,12 @@ public class AskDocumentService {
 
     public Map<String, Object> answer(String question, String semanticVersion, List<Map<String, Object>> hits) {
         StringBuilder text = new StringBuilder("根据文档知识：\n\n");
-        for (Map<String, Object> hit : hits.stream().limit(3).toList()) {
+        int topScore = hits.isEmpty() ? 0 : ((Number) hits.get(0).getOrDefault("score", 0)).intValue();
+        int minimumScore = Math.max(20, topScore / 2);
+        for (Map<String, Object> hit : hits.stream()
+                .filter(item -> ((Number) item.getOrDefault("score", 0)).intValue() >= minimumScore)
+                .limit(3)
+                .toList()) {
             text.append("**").append(hit.get("title")).append("**\n");
             text.append(hit.get("content")).append("\n\n");
         }
@@ -159,7 +164,15 @@ public class AskDocumentService {
                 || text.contains("什么是")
                 || text.contains("定义")
                 || text.contains("怎么算")
+                || text.contains("怎么计算")
                 || text.contains("如何计算")
+                || text.contains("如何算")
+                || text.contains("怎么统计")
+                || text.contains("如何统计")
+                || text.contains("计算公式")
+                || text.contains("计算逻辑")
+                || text.contains("取数逻辑")
+                || text.contains("怎么取数")
                 || text.contains("口径说明")
                 || text.contains("文档");
     }

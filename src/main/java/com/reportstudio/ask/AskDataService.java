@@ -231,7 +231,7 @@ public class AskDataService {
 
     private AskIntent refineWithLlm(AskIntent intent) {
         String catalogText = catalog.metrics().stream()
-                .map(metric -> metric.id() + " " + metric.title() + " " + String.join("/", metric.aliases()))
+                .map(metric -> metric.id() + " " + metric.title() + " " + String.join("/", catalog.metricAliases(metric.id())))
                 .reduce((a, b) -> a + "\n" + b)
                 .orElse("");
         String content = llm.complete(
@@ -260,6 +260,9 @@ public class AskDataService {
                                  SemanticCatalog.Metric metric, AskIntent intent) {
         if (intent.period() != null && !intent.period().isBlank()) {
             return intent.period();
+        }
+        if (!intent.latestPeriod()) {
+            return null;
         }
         String sql = queryCompiler.latestPeriodSql(metric.id());
         if (sql == null) {

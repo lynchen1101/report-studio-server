@@ -1,3 +1,6 @@
+# The final image embeds the ask skill from the BuildKit context "skillctx".
+# Compose supplies it from ./.claude/skills. For a standalone build use:
+#   docker build --build-context skillctx=../.claude/skills -t report-studio-server .
 FROM registry.cn-hangzhou.aliyuncs.com/dockerhub_mirror/java:17-anolis AS builder
 
 RUN curl -fsSL -o /tmp/maven.tgz https://repo.huaweicloud.com/apache/maven/maven-3/3.9.9/binaries/apache-maven-3.9.9-bin.tar.gz \
@@ -20,6 +23,7 @@ RUN yum install -y wqy-microhei-fonts \
 
 WORKDIR /app
 COPY --from=builder /tmp/app.jar /app/app.jar
+COPY --from=skillctx aps-plan-ask /app/skills/aps-plan-ask
 EXPOSE 8086
 ENV TZ=Asia/Shanghai \
     LANG=C.UTF-8 \

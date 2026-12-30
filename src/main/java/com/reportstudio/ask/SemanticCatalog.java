@@ -10,6 +10,7 @@ import org.springframework.stereotype.Component;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -48,6 +49,9 @@ public class SemanticCatalog {
     private volatile List<Metric> metrics;
     private volatile Map<String, Metric> byId;
     private volatile String version;
+    private volatile Map<String, List<String>> glossaryMetricAliases = Map.of();
+    private volatile Map<String, List<String>> glossaryDimensionAliases = Map.of();
+    private volatile Map<String, List<String>> glossaryBoundTerms = Map.of();
 
     public SemanticCatalog(ObjectMapper mapper) {
         this.mapper = mapper;
@@ -73,6 +77,27 @@ public class SemanticCatalog {
         this.version = nextVersion == null || nextVersion.isBlank()
                 ? nextRoot.path("version").asText("2.0.0")
                 : nextVersion;
+        this.glossaryMetricAliases = aliasMap(nextRoot.path("glossary").path("aliases").path("metrics"));
+        this.glossaryDimensionAliases = aliasMap(nextRoot.path("glossary").path("aliases").path("dimensions"));
+        Map<String, List<String>> terms = new LinkedHashMap<>();
+        for (JsonNode term : nextRoot.path("glossary").path("terms")) {
+            String name = text(term, "term");
+            if (name.isBlank()) {
+                continue;
+            }
+            LinkedHashSet<String> targets = new LinkedHashSet<>();
+            String target = text(term, "metricId");
+            if (!target.isBlank()) {
+                targets.add(target);
+            }
+            targets.addAll(strings(term.path("metricIds")));
+            for (String metricId : targets) {
+                terms.computeIfAbsent(metricId, ignored -> new ArrayList<>()).add(name);
+            }
+        }
+        Map<String, List<String>> immutableTerms = new LinkedHashMap<>();
+        terms.forEach((key, value) -> immutableTerms.put(key, List.copyOf(value)));
+        this.glossaryBoundTerms = Map.copyOf(immutableTerms);
     }
 
     public SemanticCatalog overlay(Metric metric) {
@@ -96,6 +121,46 @@ public class SemanticCatalog {
 
     public List<Metric> metrics() {
         return metrics;
+    }
+
+    /**
+     * 指标别名 + 业务语义别名。确定性匹配与 LLM 提示应使用这个合并结果。
+     */
+    public List<String> metricAliases(String metricId) {
+        Metric metric = byId.get(metricId);
+        if (metric == null) {
+            return List.of();
+        }
+        LinkedHashSet<String> merged = new LinkedHashSet<>(metric.aliases());
+        for (String alias : glossaryMetricAliases.getOrDefault(metricId, List.of())) {
+            if (alias != null && !alias.isBlank()) {
+                merged.add(alias);
+            }
+        }
+        return new ArrayList<>(merged);
+    }
+
+    public Map<String, List<String>> dimensionAliases() {
+        return glossaryDimensionAliases;
+    }
+
+    private static Map<String, List<String>> aliasMap(JsonNode node) {
+        if (node == null || !node.isObject()) {
+            return Map.of();
+        }
+        Map<String, List<String>> out = new LinkedHashMap<>();
+        node.fields().forEachRemaining(entry -> {
+            List<String> values = new ArrayList<>();
+            for (String value : strings(entry.getValue())) {
+                if (value != null && !value.isBlank() && !values.contains(value)) {
+                    values.add(value);
+                }
+            }
+            if (!values.isEmpty()) {
+                out.put(entry.getKey(), List.copyOf(values));
+            }
+        });
+        return Map.copyOf(out);
     }
 
     public Optional<Metric> find(String id) {
@@ -154,7 +219,7 @@ public class SemanticCatalog {
         if (metric.title().toLowerCase(Locale.ROOT).contains(q) || q.contains(metric.title().toLowerCase(Locale.ROOT))) {
             best = Math.max(best, 40 + metric.title().length());
         }
-        for (String alias : metric.aliases()) {
+        for (String alias : metricAliases(metric.id())) {
             String a = alias.toLowerCase(Locale.ROOT);
             if (a.isBlank()) {
                 continue;
@@ -163,6 +228,12 @@ public class SemanticCatalog {
                 best = Math.max(best, 20 + a.length() * 3);
             } else if (q.length() >= 2 && a.contains(q)) {
                 best = Math.max(best, 12 + q.length());
+            }
+        }
+        for (String term : glossaryBoundTerms.getOrDefault(metric.id(), List.of())) {
+            String bound = term.toLowerCase(Locale.ROOT);
+            if (!bound.isBlank() && q.contains(bound)) {
+                best = Math.max(best, 24 + bound.length() * 3);
             }
         }
         if (metric.certified()) {
