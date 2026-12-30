@@ -69,7 +69,6 @@ public class SchemaMigrator {
     }
 
     private void ensureMpsObjects() {
-        ensureMpsQuietly("视图", this::ensureMpsViews);
         ensureMpsQuietly("数据集", this::ensureMpsDatasets);
     }
 
@@ -79,99 +78,6 @@ public class SchemaMigrator {
         } catch (Exception ex) {
             LOG.warn("MPS {}初始化失败，已跳过，不影响主服务启动：{}", name, ex.getMessage());
         }
-    }
-
-    private void ensureMpsViews() {
-        jdbc.execute("""
-                CREATE OR REPLACE VIEW mps_v_plan_effectiveness AS
-                SELECT
-                  t.id,
-                  t.entity,
-                  to_char(t.period_date, 'YYYY-MM-DD') AS "periodDate",
-                  t.period_label AS "periodLabel",
-                  to_char(t.updated_at, 'YYYY-MM-DD HH24:MI:SS') AS "updatedAt",
-                  t.meta,
-                  t.kpi,
-                  t.weekly_compare AS "weeklyCompare",
-                  t.effectiveness_distribution AS "effectivenessDistribution",
-                  t.deviation_types AS "deviationTypes",
-                  COALESCE((
-                    SELECT jsonb_agg(jsonb_build_object(
-                      'code', p.project_code,
-                      'materialCount', p.material_count,
-                      'validity', p.validity,
-                      'qtyDiff', p.qty_diff_pct,
-                      'qtyDiffAmount', p.qty_diff_amount,
-                      'mainTotal', p.main_total,
-                      'procTotal', p.proc_total,
-                      'rhythmShift', p.rhythm_shift,
-                      'deviationType', p.deviation_type,
-                      'mainBars', jsonb_build_array(p.main_w1, p.main_w2, p.main_w3, p.main_w4),
-                      'procBars', jsonb_build_array(p.proc_w1, p.proc_w2, p.proc_w3, p.proc_w4)
-                    ) ORDER BY p.id)
-                    FROM mps_effectiveness_project p
-                    WHERE p.snapshot_id = t.id
-                  ), '[]'::jsonb) AS "projects",
-                  COALESCE((
-                    SELECT jsonb_object_agg(pm.project_code, pm.rows_json)
-                    FROM (
-                      SELECT m.project_code, jsonb_agg(jsonb_build_object(
-                        'id', m.id,
-                        'code', m.material_code,
-                        'desc', m.material_desc,
-                        'project', m.project_code,
-                        'planner', m.planner,
-                        'planQty', m.plan_qty,
-                        'grade', m.grade,
-                        'validity', m.validity,
-                        'main', jsonb_build_array(m.main_w1, m.main_w2, m.main_w3, m.main_w4),
-                        'proc', jsonb_build_array(m.proc_w1, m.proc_w2, m.proc_w3, m.proc_w4),
-                        'cumulative', jsonb_build_array(m.cum_w1, m.cum_w2, m.cum_w3, m.cum_w4),
-                        'qtyDiff', m.qty_diff_pct,
-                        'deviation', m.deviation_type,
-                        'deviationColor', m.deviation_color,
-                        'wip', m.wip_qty,
-                        'adjust', m.adjust_qty,
-                        'factory', m.factory,
-                        'hasVolume', m.has_volume
-                      ) ORDER BY m.id) AS rows_json
-                      FROM mps_effectiveness_material m
-                      WHERE m.snapshot_id = t.id
-                      GROUP BY m.project_code
-                    ) pm
-                  ), '{}'::jsonb) AS "projectMaterials",
-                  COALESCE((
-                    SELECT jsonb_agg(jsonb_build_object(
-                      'id', m.id,
-                      'code', m.material_code,
-                      'desc', m.material_desc,
-                      'project', m.project_code,
-                      'planner', m.planner,
-                      'planQty', m.plan_qty,
-                      'grade', m.grade,
-                      'validity', m.validity,
-                      'main', jsonb_build_array(m.main_w1, m.main_w2, m.main_w3, m.main_w4),
-                      'proc', jsonb_build_array(m.proc_w1, m.proc_w2, m.proc_w3, m.proc_w4),
-                      'cumulative', jsonb_build_array(m.cum_w1, m.cum_w2, m.cum_w3, m.cum_w4),
-                      'qtyDiff', m.qty_diff_pct,
-                      'deviation', m.deviation_type,
-                      'deviationColor', m.deviation_color,
-                      'wip', m.wip_qty,
-                      'adjust', m.adjust_qty,
-                      'factory', m.factory,
-                      'hasVolume', m.has_volume
-                    ) ORDER BY m.id)
-                    FROM mps_effectiveness_material m
-                    WHERE m.snapshot_id = t.id
-                  ), '[]'::jsonb) AS "materialRows"
-                FROM mps_plan_effectiveness t;
-
-                CREATE OR REPLACE VIEW mps_v_period_options AS
-                SELECT DISTINCT 'effectiveness'::text AS scope,
-                       to_char(period_date, 'YYYY-MM-DD') AS "periodDate",
-                       period_label AS "periodLabel"
-                FROM mps_plan_effectiveness;
-                """);
     }
 
     private void ensureMpsDatasets() {
@@ -189,12 +95,7 @@ public class SchemaMigrator {
             huaweiId = ids.isEmpty() ? null : ids.get(0);
         }
         String q = schema.isEmpty() ? "" : schema + ".";
-        String[][] definitions = {
-                {"mps_plan_effectiveness",
-                        "select * from " + q + "mps_v_plan_effectiveness where entity = :entity and \"periodDate\" = cast(:period as text)"},
-                {"mps_period_options",
-                        "select scope, \"periodDate\", \"periodLabel\" from " + q + "mps_v_period_options"}
-        };
+        String[][] definitions = {};
         jdbc.update("""
                 delete from rs_dataset
                 where name in ('mpsVolatilityAnalysis', 'mpsBalanceAnalysis', 'mpsMultiPeriodTrend',
