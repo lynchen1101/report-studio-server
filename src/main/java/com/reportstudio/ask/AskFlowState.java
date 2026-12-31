@@ -17,6 +17,7 @@ import java.util.Set;
 public final class AskFlowState {
     public enum Terminal {
         CERTIFIED,
+        REPORT_QUERY,
         EXPLORATORY,
         CLARIFICATION,
         CAPABILITY,
@@ -26,7 +27,8 @@ public final class AskFlowState {
 
     private static final Set<String> RESPONSE_KINDS =
             Set.of("clarification", "capability", "not_found", "general");
-    private static final String DEFAULT_UNRESOLVED_CONCLUSION = "未命中已发布指标。请继续检索元数据。";
+    private static final String DEFAULT_UNRESOLVED_CONCLUSION =
+            "当前知识未覆盖这个问题。请补充报表、指标、时间范围或业务对象；不会再用全库探索 SQL 兜底。";
     private static final String FATAL_CONCLUSION = "问数规划暂不可用，请稍后重试。";
 
     private final String semanticVersion;
@@ -38,6 +40,8 @@ public final class AskFlowState {
 
     private Terminal terminal;
     private Map<String, Object> certified;
+    private Map<String, Object> reportQuery;
+    private Map<String, Object> workbenchQuery;
     private Map<String, Object> lastUnmatchedCertified;
     private final List<Map<String, Object>> sqlRuns = new ArrayList<>();
     private Map<String, Object> primarySql;
@@ -49,6 +53,7 @@ public final class AskFlowState {
     private final List<Map<String, Object>> candidates = new ArrayList<>();
     private final List<Map<String, Object>> toolErrors = new ArrayList<>();
     private final Set<String> skills = new LinkedHashSet<>();
+    private final Map<String, Map<String, Object>> knowledgeSources = new LinkedHashMap<>();
     private String lastAssistantText = "";
     private boolean fatal;
 
@@ -129,6 +134,49 @@ public final class AskFlowState {
         }
     }
 
+    public void recordKnowledgeSearch(Map<String, Object> result) {
+        if (result == null || !(result.get("hits") instanceof List<?> hits)) {
+            return;
+        }
+        int count = 0;
+        for (Object item : hits) {
+            if (count >= 3) {
+                break;
+            }
+            if (item instanceof Map<?, ?> hit) {
+                recordKnowledgeSource(hit, false);
+                count++;
+            }
+        }
+    }
+
+    public void recordKnowledgeRead(Map<String, Object> result) {
+        if (result != null) {
+            recordKnowledgeSource(result, true);
+        }
+    }
+
+    private void recordKnowledgeSource(Map<?, ?> source, boolean read) {
+        String id = source.get("id") == null ? "" : String.valueOf(source.get("id"));
+        if (id.isBlank()) {
+            return;
+        }
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("id", id);
+        item.put("title", source.get("title") == null ? "" : String.valueOf(source.get("title")));
+        item.put("section", source.get("section") == null ? "" : String.valueOf(source.get("section")));
+        item.put("scope", source.get("scope") == null ? "" : String.valueOf(source.get("scope")));
+        item.put("source", source.get("source") == null ? "" : String.valueOf(source.get("source")));
+        item.put("path", source.get("path") == null ? "" : String.valueOf(source.get("path")));
+        item.put("read", read);
+        knowledgeSources.merge(id, item, (oldItem, newItem) -> {
+            if (Boolean.TRUE.equals(oldItem.get("read")) && !Boolean.TRUE.equals(newItem.get("read"))) {
+                return oldItem;
+            }
+            return newItem;
+        });
+    }
+
     public Map<String, Object> catalog() {
         return catalog;
     }
@@ -164,6 +212,31 @@ public final class AskFlowState {
         }
         this.certified = copy;
         this.terminal = Terminal.CERTIFIED;
+        return true;
+    }
+
+    /**
+     * 保存按已收录报表知识生成并执行的只读查询结果。查询成功即为数据类终态，
+     * 不再要求用户确认探索 SQL，也不允许模型再改写主结果。
+     */
+    public boolean recordReportQuery(Map<String, Object> result) {
+        if (result == null || isTerminal()) {
+            return false;
+        }
+        this.reportQuery = new LinkedHashMap<>(result);
+        this.terminal = Terminal.REPORT_QUERY;
+        return true;
+    }
+
+    /**
+     * 记录一次成功的 APS 工作台查询结果。工作台查询不立即结束本轮：模型可以先查批次、
+     * 再查汇总或明细，最后用 respond 总结；展示时采用本轮最近一次工作台查询结果。
+     */
+    public boolean recordWorkbenchQuery(Map<String, Object> result) {
+        if (result == null || result.get("error") != null) {
+            return false;
+        }
+        this.workbenchQuery = new LinkedHashMap<>(result);
         return true;
     }
 
@@ -301,18 +374,51 @@ public final class AskFlowState {
     public Map<String, Object> buildAnswer(String question, String conversationId) {
         Map<String, Object> answer;
         if (terminal == null) {
-            answer = buildUnresolved(question, conversationId);
+            answer = workbenchQuery == null
+                    ? buildUnresolved(question, conversationId)
+                    : buildWorkbenchQuery(question, conversationId);
         } else {
             answer = switch (terminal) {
                 case CERTIFIED -> buildCertified(question, conversationId);
+                case REPORT_QUERY -> buildReportQuery(question, conversationId);
                 case EXPLORATORY -> buildExploratory(question, conversationId);
                 case CLARIFICATION, CAPABILITY, NOT_FOUND, GENERAL -> buildResponse(question, conversationId);
             };
+            if (workbenchQuery != null && terminal == Terminal.GENERAL) {
+                Map<String, Object> workbenchAnswer = buildWorkbenchQuery(question, conversationId);
+                if (responseConclusion != null && !responseConclusion.isBlank()) {
+                    workbenchAnswer.put("conclusion", responseConclusion);
+                }
+                answer = workbenchAnswer;
+            }
         }
         if (!skills.isEmpty()) {
             answer.put("skills", List.copyOf(skills));
         }
+        List<Map<String, Object>> sources = knowledgeSources();
+        if (!sources.isEmpty()) {
+            answer.put("knowledgeSources", sources);
+        }
         return answer;
+    }
+
+    private List<Map<String, Object>> knowledgeSources() {
+        List<Map<String, Object>> read = new ArrayList<>();
+        List<Map<String, Object>> searched = new ArrayList<>();
+        for (Map<String, Object> source : knowledgeSources.values()) {
+            boolean wasRead = Boolean.TRUE.equals(source.get("read"));
+            Map<String, Object> publicView = new LinkedHashMap<>(source);
+            publicView.remove("read");
+            if (wasRead) {
+                read.add(publicView);
+            } else {
+                searched.add(publicView);
+            }
+        }
+        if (!read.isEmpty()) {
+            return read.size() > 8 ? new ArrayList<>(read.subList(0, 8)) : read;
+        }
+        return searched.size() > 3 ? new ArrayList<>(searched.subList(0, 3)) : searched;
     }
 
     private Map<String, Object> buildCertified(String question, String conversationId) {
@@ -344,6 +450,46 @@ public final class AskFlowState {
         answer.put("rowCount", 0);
         if (answer.get("conclusion") == null || String.valueOf(answer.get("conclusion")).isBlank()) {
             answer.put("conclusion", "已生成探索性只读 SQL，确认后才会执行查询。");
+        }
+        return withToolErrors(answer);
+    }
+
+    private Map<String, Object> buildReportQuery(String question, String conversationId) {
+        Map<String, Object> answer = reportQuery == null
+                ? new LinkedHashMap<>() : new LinkedHashMap<>(reportQuery);
+        putIdentity(answer, question, conversationId);
+        answer.put("kind", AnswerKind.REPORT_QUERY.value());
+        answer.put("runtime", runtime);
+        answer.put("agent", answer.getOrDefault("agent", "report-studio-java-agent"));
+        answer.put("semanticVersion", semanticVersion);
+        answer.put("matched", true);
+        answer.put("certified", false);
+        answer.put("needsSqlConfirm", false);
+        if (answer.get("conclusion") == null || String.valueOf(answer.get("conclusion")).isBlank()) {
+            Object count = answer.getOrDefault("rowCount", 0);
+            answer.put("conclusion", "已按已收录的运营报表知识执行只读查询，返回 " + count + " 行。");
+        }
+        return withToolErrors(answer);
+    }
+
+    private Map<String, Object> buildWorkbenchQuery(String question, String conversationId) {
+        Map<String, Object> answer = workbenchQuery == null
+                ? new LinkedHashMap<>() : new LinkedHashMap<>(workbenchQuery);
+        putIdentity(answer, question, conversationId);
+        answer.put("kind", AnswerKind.WORKBENCH_QUERY.value());
+        answer.put("runtime", runtime);
+        answer.put("agent", answer.getOrDefault("agent", "report-studio-java-agent"));
+        answer.put("semanticVersion", semanticVersion);
+        answer.put("matched", true);
+        answer.put("certified", false);
+        answer.put("needsSqlConfirm", false);
+        String finalText = lastAssistantText == null ? "" : lastAssistantText.trim();
+        if (!finalText.isBlank()) {
+            // 模型在工作台查询后直接用文本结束时，把它的总结作为结论，而不是丢回默认话术。
+            answer.put("conclusion", finalText);
+        } else if (answer.get("conclusion") == null || String.valueOf(answer.get("conclusion")).isBlank()) {
+            Object count = answer.getOrDefault("rowCount", 0);
+            answer.put("conclusion", "已查询 APS 工作台数据，返回 " + count + " 行。");
         }
         return withToolErrors(answer);
     }

@@ -2,6 +2,8 @@ package com.reportstudio.ask;
 
 public enum AnswerKind {
     CERTIFIED("certified"),
+    REPORT_QUERY("report_query"),
+    WORKBENCH_QUERY("workbench_query"),
     EXPLORATORY("exploratory"),
     CLARIFICATION("clarification"),
     CAPABILITY("capability"),

@@ -121,7 +121,7 @@ class AskFlowStateTest {
         assertEquals(false, answer.get("matched"));
         assertEquals(false, answer.get("certified"));
         assertEquals(true, answer.get("needsExploration"));
-        assertTrue(String.valueOf(answer.get("conclusion")).contains("未命中"));
+        assertTrue(String.valueOf(answer.get("conclusion")).contains("当前知识未覆盖"));
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> errors = (List<Map<String, Object>>) answer.get("toolErrors");
         assertEquals("STUDIO_UNAVAILABLE", errors.get(0).get("code"));

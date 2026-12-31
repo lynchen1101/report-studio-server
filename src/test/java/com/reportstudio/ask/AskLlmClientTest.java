@@ -96,6 +96,23 @@ class AskLlmClientTest {
     }
 
     @Test
+    void forcedToolChoiceIsSentWhenRequested() throws Exception {
+        AtomicReference<String> request = new AtomicReference<>();
+        AskLlmClient client = clientFor("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\"}}]}",
+                200, request, new AtomicInteger());
+        List<Map<String, Object>> tools = List.of(Map.of(
+                "type", "function",
+                "function", Map.of("name", "respond", "description", "respond",
+                        "parameters", Map.of("type", "object"))));
+
+        client.chat(List.of(Map.of("role", "user", "content", "hi")), tools, "required");
+
+        JsonNode sent = mapper.readTree(request.get());
+        assertEquals("required", sent.path("tool_choice").asText());
+        assertEquals("respond", sent.path("tools").path(0).path("function").path("name").asText());
+    }
+
+    @Test
     void retriesServerErrorOnceThenThrowsTypedException() throws Exception {
         AtomicInteger requests = new AtomicInteger();
         AskLlmClient client = clientFor("{\"error\":\"boom\"}", 500,

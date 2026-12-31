@@ -40,6 +40,7 @@ class JavaAskAgentSkillTest {
     private AskLlmClient llm;
     private SemanticCatalog view;
     private AskAgent agent;
+    private AskWikiService wiki;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -75,8 +76,18 @@ class JavaAskAgentSkillTest {
         Files.writeString(skillDir.resolve("references/01-rules.md"), "REFERENCE_MARKER", StandardCharsets.UTF_8);
 
         AskSkillRegistry registry = new AskSkillRegistry(List.of(tempDir), Set.of("aps-plan-ask"));
+        Path wikiRoot = tempDir.resolve("wiki");
+        Files.createDirectories(wikiRoot.resolve("engine"));
+        Files.writeString(wikiRoot.resolve("engine/wiki-test.md"), """
+                # 供需平衡测试
+
+                ## 结论
+
+                供需平衡为负表示该时段存在缺口，不能把负数直接相加。
+                """, StandardCharsets.UTF_8);
+        wiki = new AskWikiService(List.of(new AskWikiService.WikiRoot("aps", wikiRoot)));
         agent = new AskAgent(askData, explore, semantic, llm,
-                new AskMetrics(), mapper, 8, 120_000L, registry);
+                new AskMetrics(), mapper, 8, 120_000L, registry, wiki);
     }
 
     @AfterEach
@@ -128,6 +139,8 @@ class JavaAskAgentSkillTest {
         List<String> toolNames = toolsCaptor.getAllValues().get(0).stream().map(JavaAskAgentSkillTest::toolName).toList();
         assertTrue(toolNames.contains("load_skill"));
         assertTrue(toolNames.contains("read_skill_reference"));
+        assertTrue(toolNames.contains("search_knowledge"));
+        assertTrue(toolNames.contains("read_knowledge"));
 
         List<Map<String, Object>> secondMessages = messagesCaptor.getAllValues().get(1);
         Map<String, Object> toolMessage = secondMessages.get(secondMessages.size() - 1);
@@ -191,6 +204,93 @@ class JavaAskAgentSkillTest {
         assertEquals(List.of("aps-plan-ask"), answer.get("skills"));
         verify(askData, never()).compilePublished(anyString(), any(), anyString());
         verify(askData, never()).queryPublished(anyString(), any(), anyString());
+    }
+
+    @Test
+    void reportKnowledgeToolsReplaceExplorationTools() {
+        when(llm.chat(anyList(), anyList())).thenReturn(
+                toolCalls(call("call-1", "respond",
+                        "{\"kind\":\"general\",\"conclusion\":\"按报表知识回答\"}")));
+
+        agent.ask(prepared("MFP 报表问题"), null);
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<Map<String, Object>>> toolsCaptor = ArgumentCaptor.forClass(List.class);
+        verify(llm).chat(anyList(), toolsCaptor.capture());
+        List<String> toolNames = toolsCaptor.getValue().stream().map(JavaAskAgentSkillTest::toolName).toList();
+        assertTrue(toolNames.contains("run_report_sql"));
+        assertTrue(toolNames.contains("run_workbench_sql"));
+        assertFalse(toolNames.contains("search_ask_tables"));
+        assertFalse(toolNames.contains("describe_ask_table"));
+        assertFalse(toolNames.contains("run_readonly_sql"));
+    }
+
+    @Test
+    void reportSqlExecutesDirectlyAndKeepsRowsWithoutConfirmation() {
+        String sql = "select supply_unit_code as factory, count(*) as open from themetis_erp.erp_production_order "
+                + "where tenant_id = 100008 group by supply_unit_code limit 10";
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("kind", "report_query");
+        result.put("queryId", "q-report");
+        result.put("sql", sql);
+        result.put("columns", List.of("factory", "open"));
+        result.put("rows", List.of(Map.of("factory", "F1", "open", 2)));
+        result.put("rowCount", 1);
+        result.put("semanticVersion", "3.0.7");
+        result.put("tenantId", "100008");
+        result.put("datasourceId", 2L);
+        result.put("conclusion", "已按已收录的运营报表知识执行只读查询，返回 1 行。");
+        when(explore.queryReport(sql, Map.of())).thenReturn(result);
+        when(llm.chat(anyList(), anyList())).thenReturn(
+                toolCalls(call("call-1", "run_report_sql", "{\"sql\":\"" + sql.replace("\"", "\\\"") + "\"}")));
+
+        Map<String, Object> answer = agent.ask(prepared("MFP 按工厂统计未完工工单"), null);
+
+        assertEquals("report_query", answer.get("kind"));
+        assertEquals(false, Boolean.TRUE.equals(answer.get("needsSqlConfirm")));
+        assertEquals(result.get("rows"), answer.get("rows"));
+        assertEquals(List.of("aps-plan-ask"), answer.get("skills"));
+        verify(explore).queryReport(sql, Map.of());
+    }
+
+    @Test
+    void reportSqlIsRejectedWithoutActiveReportSkill() {
+        AskAgent noSkill = new AskAgent(askData, explore, semantic, llm,
+                new AskMetrics(), mapper, 8, 120_000L, AskSkillRegistry.disabled());
+        when(llm.chat(anyList(), anyList())).thenReturn(
+                toolCalls(call("call-1", "run_report_sql", "{\"sql\":\"select 1\"}")),
+                toolCalls(call("call-2", "respond",
+                        "{\"kind\":\"not_found\",\"conclusion\":\"当前知识未覆盖\"}")));
+
+        Map<String, Object> answer = noSkill.ask(
+                prepared("请按知识统计未完工工单"), null);
+
+        assertEquals("not_found", answer.get("kind"));
+        verify(explore, never()).queryReport(anyString(), any());
+    }
+
+    @Test
+    void knowledgeToolsSearchReadAndReturnSources() {
+        when(llm.chat(anyList(), anyList())).thenReturn(
+                toolCalls(call("call-1", "search_knowledge",
+                        "{\"query\":\"供需平衡为负\",\"scope\":\"aps\"}")),
+                toolCalls(call("call-2", "read_knowledge",
+                        "{\"id\":\"aps/engine/wiki-test.md#1\"}")),
+                toolCalls(call("call-3", "respond",
+                        "{\"kind\":\"general\",\"conclusion\":\"负平衡表示该时段存在缺口。\"}")));
+
+        Map<String, Object> answer = agent.ask(prepared("MFP 供需平衡为负是什么意思？"), null);
+
+        assertEquals("general", answer.get("kind"));
+        assertEquals("负平衡表示该时段存在缺口。", answer.get("conclusion"));
+        assertEquals(List.of("aps-plan-ask"), answer.get("skills"));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> sources = (List<Map<String, Object>>) answer.get("knowledgeSources");
+        assertEquals(1, sources.size());
+        assertEquals("aps/engine/wiki-test.md#1", sources.get(0).get("id"));
+        assertTrue(String.valueOf(sources.get(0).get("path")).contains("wiki-test.md"));
+        verify(llm, times(3)).chat(anyList(), anyList());
+        verify(explore, never()).preview(anyString());
     }
 
     private static String toolName(Object tool) {

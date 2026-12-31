@@ -85,6 +85,11 @@ public class AskIntentParser {
         } else if (q.contains("dun-time") || raw.contains("时段")) {
             figure = "DUN-TIME";
         }
+        // 物料计划准确率（报表 16）只支持 DUN-DAY / DUN-TIME；未指定图码时按可用的日维度取数。
+        if (metric != null && "mrp_accuracy".equals(metric.id())
+                && !q.contains("dun-week") && !raw.contains("周维度")) {
+            figure = "DUN-TIME".equals(figure) ? "DUN-TIME" : "DUN-DAY";
+        }
         String org = null;
         Matcher orgMatcher = ORG.matcher(raw);
         if (orgMatcher.find()) {

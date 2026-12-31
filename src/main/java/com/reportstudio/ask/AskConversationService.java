@@ -30,6 +30,7 @@ public class AskConversationService {
     private final AskDocumentService documents;
     private final AskMetrics metrics;
     private final AskAgent javaAgent;
+    private final AskSkillRegistry skillRegistry;
     private final String engine;
     private final int javaCanaryPercent;
 
@@ -54,7 +55,6 @@ public class AskConversationService {
                 javaAgent, engine, 0);
     }
 
-    @Autowired
     public AskConversationService(AskDataService askData,
                                   @Lazy AskExploreService explore,
                                   AskAgentClient agent,
@@ -64,6 +64,20 @@ public class AskConversationService {
                                   @Lazy AskAgent javaAgent,
                                   @Value("${report-studio.ask.engine:python}") String engine,
                                   @Value("${report-studio.ask.java-canary-percent:0}") int javaCanaryPercent) {
+        this(askData, explore, agent, history, documents, metrics, javaAgent, engine, javaCanaryPercent, null);
+    }
+
+    @Autowired
+    public AskConversationService(AskDataService askData,
+                                  @Lazy AskExploreService explore,
+                                  AskAgentClient agent,
+                                  AskHistoryService history,
+                                  AskDocumentService documents,
+                                  AskMetrics metrics,
+                                  @Lazy AskAgent javaAgent,
+                                  @Value("${report-studio.ask.engine:python}") String engine,
+                                  @Value("${report-studio.ask.java-canary-percent:0}") int javaCanaryPercent,
+                                  AskSkillRegistry skillRegistry) {
         this.askData = askData;
         this.explore = explore;
         this.agent = agent;
@@ -71,6 +85,7 @@ public class AskConversationService {
         this.documents = documents;
         this.metrics = metrics;
         this.javaAgent = javaAgent;
+        this.skillRegistry = skillRegistry;
         this.engine = engine == null ? "python" : engine.trim().toLowerCase(Locale.ROOT);
         this.javaCanaryPercent = Math.max(0, Math.min(100, javaCanaryPercent));
     }
@@ -112,25 +127,19 @@ public class AskConversationService {
             stages.accept(stage("reuse", "正在保存本次问数结果"));
             return persist(turn, prepared, confirmed);
         }
-        stages.accept(stage("understand", "正在召回已发布口径和文档知识"));
+        stages.accept(stage("understand", "正在确认问数范围和可用知识"));
         Prepared prepared = prepare(turn);
+        boolean skillMatched = matchesSkill(prepared.originalQuestion())
+                || matchesSkill(prepared.question());
         if (prepared.clarification() != null) {
             stages.accept(stage("review", "需要先确认查询对象"));
             stages.accept(stage("reuse", "正在保存本次问数结果"));
             return persist(turn, prepared, prepared.clarification());
         }
-        if (prepared.selectedMetricId() == null) {
-            Map<String, Object> documented = documents.answerIfMatched(prepared.originalQuestion(), prepared.semanticVersion());
-            if (documented != null) {
-                stages.accept(stage("understand", "正在检索文档知识"));
-                documented.put("conversationId", prepared.conversationId());
-                documented.put("resolvedQuestion", prepared.question());
-                stages.accept(stage("reuse", "正在保存本次问数结果"));
-                return persist(turn, prepared, documented);
-            }
-        }
-        stages.accept(stage("understand", "正在检索元数据和字段"));
-        stages.accept(stage("plan", "正在规划认证查询或探索查询"));
+        stages.accept(stage("understand", skillMatched
+                ? "正在核对已发布口径和运营报表知识"
+                : "正在核对已发布口径"));
+        stages.accept(stage("plan", "正在规划认证查询或报表查询"));
         Map<String, Object> answer;
         boolean canaryJava = !"java".equals(engine)
                 && javaAgent != null
@@ -155,7 +164,7 @@ public class AskConversationService {
             }
         } else if (javaMode) {
             stages.accept(stage("execute", prepared.selectedTable() == null
-                    ? "正在按已发布语义查询" : "正在按元数据探索查询"));
+                    ? "正在按已发布语义查询" : "正在处理已选对象"));
             answer = deterministicJavaFallback(prepared);
         } else if (agent.enabled()) {
             metrics.increment("ask.agent.calls");
@@ -184,7 +193,7 @@ public class AskConversationService {
             }
         } else {
             metrics.increment("ask.java.calls");
-            stages.accept(stage("execute", prepared.selectedTable() == null ? "正在按已发布语义查询" : "正在按元数据探索查询"));
+            stages.accept(stage("execute", prepared.selectedTable() == null ? "正在按已发布语义查询" : "正在处理已选对象"));
             answer = javaAsk(prepared);
         }
         if (!javaMode) {
@@ -194,15 +203,8 @@ public class AskConversationService {
         answer = adaptClarifications(answer);
         if (Boolean.TRUE.equals(answer.get("needsSqlConfirm")) || Boolean.TRUE.equals(answer.get("needsClarification"))) {
             stages.accept(stage("review", Boolean.TRUE.equals(answer.get("needsSqlConfirm"))
-                    ? "请确认探索 SQL 后再执行"
+                    ? "请确认只读 SQL 后再执行"
                     : "需要确认统计对象和口径"));
-        }
-        documents.attach(answer, prepared.originalQuestion());
-        if (answer.get("sqlExamples") == null) {
-            List<Map<String, Object>> examples = explore.recalledExamples(prepared.originalQuestion());
-            if (!examples.isEmpty()) {
-                answer.put("sqlExamples", examples);
-            }
         }
         answer.put("conversationId", prepared.conversationId());
         answer.put("resolvedQuestion", prepared.question());
@@ -294,7 +296,9 @@ public class AskConversationService {
 
     private Map<String, Object> coerceSqlConfirm(Prepared prepared, Map<String, Object> answer) {
         if (answer == null || Boolean.TRUE.equals(answer.get("certified")) || Boolean.TRUE.equals(answer.get("needsSqlConfirm"))
-                || Boolean.TRUE.equals(answer.get("fromDocuments"))) {
+                || Boolean.TRUE.equals(answer.get("fromDocuments"))
+                || AnswerKind.REPORT_QUERY.value().equals(String.valueOf(answer.get("kind")))
+                || AnswerKind.WORKBENCH_QUERY.value().equals(String.valueOf(answer.get("kind")))) {
             return answer;
         }
         Object sql = answer.get("sql");
@@ -397,6 +401,18 @@ public class AskConversationService {
 
     private static String text(Object value) {
         return value == null ? "" : String.valueOf(value).trim();
+    }
+
+    private boolean matchesSkill(String question) {
+        if (skillRegistry == null || question == null || question.isBlank()) {
+            return false;
+        }
+        try {
+            return !skillRegistry.matching(question).isEmpty();
+        } catch (RuntimeException ex) {
+            LOG.warn("匹配问数 skill 失败，按无 skill 处理：{}", ex.getMessage());
+            return false;
+        }
     }
 
     Prepared prepare(AskTurn turn) {

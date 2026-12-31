@@ -35,11 +35,11 @@
       "datasetName": "mrp_jit_ok_rate",
       "schema": "themetis_data",
       "table": "mrp_business_jit_ok_rate",
-      "aliases": ["物料计划准确率", "计划准确率", "JIT准确率", "JIT", "准确率", "DUN-WEEK", "DUN-DAY", "DUN-TIME"],
-      "formula": "准确率 = Σ实际数量 / Σ计划数量。实际：source_code 等于 figure_code；计划：source_code = MRP_PLAN。默认维度 DUN-WEEK。",
+      "aliases": ["物料计划准确率", "计划准确率", "JIT准确率", "JIT", "准确率", "DUN-DAY", "DUN-TIME"],
+      "formula": "准确率 = Σ实际数量 / Σ计划数量。实际：source_code 等于 figure_code；计划：source_code = MRP_PLAN。只支持 DUN-DAY、DUN-TIME 两种图码，不支持 DUN-WEEK；未指定图码时默认 DUN-DAY。",
       "unit": "%",
       "periodKind": "planning",
-      "sampleQuestions": ["本期物料计划准确率是多少？", "DUN-WEEK 各一级品类准确率", "组织和物料维度的计划与实际数量"]
+      "sampleQuestions": ["本期物料计划准确率是多少？", "DUN-DAY 各一级品类准确率", "组织和物料维度的计划与实际数量"]
     },
     {
       "id": "pr_release_rate",

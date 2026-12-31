@@ -20,6 +20,7 @@ report-studio:
     java-canary-percent: ${ASK_DATA_JAVA_CANARY_PERCENT:0}
     skills-dir: ${ASK_DATA_SKILLS_DIR:}
     skill-names: ${ASK_DATA_SKILL_NAMES:aps-plan-ask}
+    wiki-roots: ${ASK_DATA_WIKI_ROOTS:}
     agent-max-steps: ${ASK_DATA_AGENT_MAX_STEPS:8}
     agent-total-timeout-ms: ${ASK_DATA_AGENT_TOTAL_TIMEOUT_MS:120000}
     stream-timeout-ms: ${REPORT_STUDIO_ASK_STREAM_TIMEOUT_MS:300000}

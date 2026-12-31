@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -179,6 +180,21 @@ class JavaAskAgentTest {
     }
 
     @Test
+    void explanationQuestionSkipsPreflightEvenWithoutReportSkill() {
+        when(llm.chat(anyList(), anyList())).thenReturn(
+                toolCalls(call("call-1", "respond",
+                        "{\"kind\":\"general\",\"conclusion\":\"这是口径解释，不执行取数\"}")));
+
+        Map<String, Object> answer = agent.ask(
+                prepared("为什么本期准确率会下降？", null, null), null);
+
+        assertEquals("general", answer.get("kind"));
+        assertEquals("这是口径解释，不执行取数", answer.get("conclusion"));
+        verify(askData, never()).compilePublished(anyString(), any(), anyString());
+        verify(askData, never()).queryPublished(anyString(), any(), anyString());
+    }
+
+    @Test
     void toolErrorThenExplicitRespondIsNotADataAnswer() {
         when(askData.queryPublished(eq("本期准确率"), any(), eq("3.0.7")))
                 .thenThrow(new IllegalArgumentException("指标服务不可用"));
@@ -291,6 +307,55 @@ class JavaAskAgentTest {
         assertEquals(List.of("统计对象", "时间范围", "过滤条件", "分组维度"), answer.get("missingFields"));
         assertTrue(String.valueOf(answer.get("conclusion")).contains("请补充或确认"));
         verify(llm, times(2)).chat(anyList(), anyList());
+    }
+
+    @Test
+    void maxStepsRecoversWithFinalRespondOnlyCall() {
+        when(explore.preview("select 1")).thenReturn(previewResult("select 1"));
+        when(llm.chat(anyList(), anyList())).thenReturn(toolCalls(call(
+                "call-1", "run_readonly_sql",
+                "{\"sql\":\"select 1\",\"final\":false}")));
+        when(llm.chat(anyList(), anyList(), eq("required"))).thenReturn(toolCalls(call(
+                "call-final", "respond",
+                "{\"kind\":\"general\",\"conclusion\":\"供需匹配详情是 APS 工作台的供需匹配明细页，核心表 pe_material_pegging。\"}")));
+        AskAgent limited = new AskAgent(askData, explore, semantic, llm,
+                new AskMetrics(), mapper, 2, 120_000L);
+
+        Map<String, Object> answer = limited.ask(
+                prepared("供需匹配详情", null, null), null);
+
+        assertEquals("general", answer.get("kind"));
+        assertTrue(String.valueOf(answer.get("conclusion")).contains("pe_material_pegging"));
+        verify(llm, times(2)).chat(anyList(), anyList());
+        verify(llm).chat(anyList(), anyList(), eq("required"));
+    }
+
+    @Test
+    void workbenchQueryRowsAreShownWithFinalResponse() {
+        Map<String, Object> workbench = new LinkedHashMap<>();
+        workbench.put("kind", "workbench_query");
+        workbench.put("matched", true);
+        workbench.put("certified", false);
+        workbench.put("columns", List.of("供应类型", "行数"));
+        workbench.put("rows", List.of(Map.of("供应类型", "PUR", "行数", 3)));
+        workbench.put("rowCount", 1);
+        workbench.put("sql", "select 'PUR' as supply_type, 3 as rows_");
+        workbench.put("conclusion", "已查询 APS 工作台数据，返回 1 行。");
+        when(explore.queryWorkbench(anyString(), anyMap())).thenReturn(workbench);
+        when(llm.chat(anyList(), anyList())).thenReturn(
+                toolCalls(call("call-1", "run_workbench_sql", "{\"sql\":\"select 1\"}")),
+                toolCalls(call("call-2", "respond",
+                        "{\"kind\":\"general\",\"conclusion\":\"最新批次 LY_MRP 202612210000070 的匹配概览如下。\"}")));
+
+        Map<String, Object> answer = agent.ask(
+                prepared("供需匹配详情", null, null), null);
+
+        assertEquals("workbench_query", answer.get("kind"));
+        assertEquals(true, answer.get("matched"));
+        assertEquals(List.of("供应类型", "行数"), answer.get("columns"));
+        assertEquals(1, answer.get("rowCount"));
+        assertTrue(String.valueOf(answer.get("conclusion")).contains("LY_MRP"));
+        verify(explore).queryWorkbench(anyString(), anyMap());
     }
 
     @Test

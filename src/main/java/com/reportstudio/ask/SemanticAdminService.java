@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 @Service
@@ -27,6 +28,7 @@ public class SemanticAdminService {
     private final SemanticCatalog catalog;
     private final AskDataService askData;
     private final ObjectMapper mapper;
+    private final Map<String, SemanticCatalog> catalogCache = new ConcurrentHashMap<>();
 
     public SemanticAdminService(SemanticStore store, SemanticCatalog catalog, AskDataService askData, ObjectMapper mapper) {
         this.store = store;
@@ -67,6 +69,7 @@ public class SemanticAdminService {
     }
 
     public void reloadPublished() {
+        catalogCache.clear();
         String version = store.currentVersion().orElse(INITIAL_VERSION);
         SemanticCatalog view = catalogFor(version);
         if (view.metrics().isEmpty()) {
@@ -80,6 +83,10 @@ public class SemanticAdminService {
         String resolved = version == null || version.isBlank()
                 ? store.currentVersion().orElse(INITIAL_VERSION)
                 : version;
+        SemanticCatalog cached = catalogCache.get(resolved);
+        if (cached != null) {
+            return cached;
+        }
         store.findRelease(resolved).orElseThrow(() -> new NoSuchElementException("发布版本不存在：" + resolved));
         List<JsonNode> definitions = store.definitionsOf(resolved);
         ObjectNode root = mapper.createObjectNode();
@@ -96,6 +103,7 @@ public class SemanticAdminService {
         root.set("glossary", SemanticDocuments.normalizeGlossary(mapper, store.glossaryOf(resolved), definitions));
         SemanticCatalog view = new SemanticCatalog(mapper);
         view.replace(root, resolved);
+        catalogCache.put(resolved, view);
         return view;
     }
 

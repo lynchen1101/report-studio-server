@@ -5,6 +5,7 @@ import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 @Component
@@ -129,7 +130,9 @@ public class MetricQueryCompiler {
     }
 
     private CompiledQuery accuracy(AskIntent intent, Map<String, String> params, List<String> caveats) {
-        caveats.add("默认维度 " + intent.figureCode() + "。期次大小写不敏感。");
+        String figure = accuracyFigure(intent);
+        params.put("figure_code", figure);
+        caveats.add("图码 " + figure + "；物料计划准确率只支持 DUN-DAY / DUN-TIME。期次大小写不敏感。");
         caveats.add("仅有计划来源、没有实际来源的期次不作为完整准确率期次。");
         caveats.add("当前可计算准确率的完整期次料号为 MOCK 演示数据，结果按看板同一口径计算。");
         String dim = intent.groupBy();
@@ -156,6 +159,26 @@ public class MetricQueryCompiler {
                 %s
                 """.formatted(select, group);
         return new CompiledQuery(sql, params, caveats, dim == null ? "total" : dim, false);
+    }
+
+    private static String accuracyFigure(AskIntent intent) {
+        String requested = intent.figureCode() == null ? "" : intent.figureCode().trim().toUpperCase(Locale.ROOT);
+        boolean explicitWeek = intent.question() != null
+                && (intent.question().toLowerCase(Locale.ROOT).contains("dun-week")
+                || intent.question().contains("周维度"));
+        if (explicitWeek) {
+            throw new IllegalArgumentException(
+                    "物料计划准确率（mrp_accuracy）只支持 DUN-DAY 或 DUN-TIME 图码，不支持 DUN-WEEK。请改用 DUN-DAY 或 DUN-TIME。");
+        }
+        if ("DUN-TIME".equals(requested)) {
+            return "DUN-TIME";
+        }
+        if ("DUN-DAY".equals(requested) || requested.isBlank() || "DUN-WEEK".equals(requested)) {
+            // 解析器对未指定图码的问题默认给 DUN-WEEK；mrp_accuracy 不支持 DUN-WEEK，回落到可用的 DUN-DAY。
+            return "DUN-DAY";
+        }
+        throw new IllegalArgumentException(
+                "物料计划准确率（mrp_accuracy）只支持 DUN-DAY 或 DUN-TIME 图码，不支持 " + requested + "。");
     }
 
     private CompiledQuery prRelease(AskIntent intent, Map<String, String> params, List<String> caveats) {

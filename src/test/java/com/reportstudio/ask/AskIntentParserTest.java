@@ -21,7 +21,18 @@ class AskIntentParserTest {
         AskIntent intent = parser.parse("本期物料计划准确率是多少？");
         assertEquals("mrp_accuracy", intent.metricId());
         assertTrue(intent.latestPeriod());
-        assertEquals("DUN-WEEK", intent.figureCode());
+        assertEquals("DUN-DAY", intent.figureCode());
+    }
+
+    @Test
+    void accuracyRespectsOnlyDayAndTimeFigures() {
+        assertEquals("DUN-DAY", parser.parse("DUN-DAY 各一级品类准确率").figureCode());
+        AskIntent time = parser.parse("DUN-TIME 各一级品类准确率");
+        assertEquals("mrp_accuracy", time.metricId());
+        assertEquals("DUN-TIME", time.figureCode());
+        AskIntent week = parser.parse("DUN-WEEK 各一级品类准确率");
+        assertEquals("mrp_accuracy", week.metricId());
+        assertEquals("DUN-WEEK", week.figureCode());
     }
 
     @Test

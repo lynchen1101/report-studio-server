@@ -27,8 +27,9 @@ import java.util.function.Consumer;
 /**
  * Java 问数引擎：一个有界的模型工具调用循环 + {@link AskFlowState} 唯一终态状态机。
  *
- * <p>所有工具直接调用进程内领域服务；执行 SQL 只能通过 {@link AskExploreService#preview}
- * 产生待确认预览，SQL 校验、屏蔽表、租户谓词和一次性 previewId 仍由既有服务负责。</p>
+ * <p>所有工具直接调用进程内领域服务。已发布指标走认证查询；已收录的运营报表由模型依据
+ * skill 参考知识生成只读 SQL，并通过受表范围约束的报表查询工具执行。口径、机制和实现类问题
+ * 只走知识路径，不为了回答解释问题而做认证预检或执行数据查询。</p>
  */
 @Service
 public class AskAgent {
@@ -44,6 +45,7 @@ public class AskAgent {
     private final AskMetrics metrics;
     private final ObjectMapper mapper;
     private final AskSkillRegistry skillRegistry;
+    private final AskWikiService wiki;
     private final int maxSteps;
     private final long totalTimeoutMs;
 
@@ -56,7 +58,8 @@ public class AskAgent {
                     ObjectMapper mapper,
                     @Value("${report-studio.ask.agent-max-steps:8}") int maxSteps,
                     @Value("${report-studio.ask.agent-total-timeout-ms:120000}") long totalTimeoutMs,
-                    AskSkillRegistry skillRegistry) {
+                    AskSkillRegistry skillRegistry,
+                    AskWikiService wiki) {
         this.askData = askData;
         this.explore = explore;
         this.semantic = semantic;
@@ -64,8 +67,22 @@ public class AskAgent {
         this.metrics = metrics;
         this.mapper = mapper;
         this.skillRegistry = skillRegistry == null ? AskSkillRegistry.disabled() : skillRegistry;
+        this.wiki = wiki == null ? new AskWikiService(List.of()) : wiki;
         this.maxSteps = Math.max(1, maxSteps);
         this.totalTimeoutMs = Math.max(1_000L, totalTimeoutMs);
+    }
+
+    public AskAgent(AskDataService askData,
+                    AskExploreService explore,
+                    SemanticAdminService semantic,
+                    AskLlmClient llm,
+                    AskMetrics metrics,
+                    ObjectMapper mapper,
+                    int maxSteps,
+                    long totalTimeoutMs,
+                    AskSkillRegistry skillRegistry) {
+        this(askData, explore, semantic, llm, metrics, mapper, maxSteps, totalTimeoutMs,
+                skillRegistry, new AskWikiService(List.of()));
     }
 
     public AskAgent(AskDataService askData,
@@ -110,9 +127,12 @@ public class AskAgent {
                 + "\n" + (prepared.question() == null ? "" : prepared.question());
         List<AskSkill> activeSkills = availableSkills.isEmpty()
                 ? List.of() : skillRegistry.matching(skillText);
-        boolean skillExplains = !activeSkills.isEmpty() && isExplanationQuestion(skillText);
-        if (skillExplains) {
-            metrics.increment("ask.engine.java.preflight.skill_skip");
+        boolean explanation = isExplanationQuestion(skillText);
+        if (explanation) {
+            metrics.increment("ask.engine.java.preflight.explanation_skip");
+            if (!activeSkills.isEmpty()) {
+                metrics.increment("ask.engine.java.preflight.skill_skip");
+            }
         } else {
             Map<String, Object> deterministic = tryPublishedMetricPreflight(prepared, view, state);
             if (deterministic != null) {
@@ -176,15 +196,27 @@ public class AskAgent {
                 }
             }
             if (!state.isTerminal() && steps >= maxSteps) {
-                // 模型在元数据检索/澄清判断上来回试探但未给终态时，不要把半成品暴露为服务故障；
-                // 让用户确认口径比返回 unresolved 更接近真实问数场景。
-                state.recordResponse(
-                        "clarification",
-                        "已检索当前可用口径和元数据，但还不足以给出确定答案。"
-                                + "请补充或确认统计对象、时间范围、过滤条件和分组维度。",
-                        List.of("统计对象", "时间范围", "过滤条件", "分组维度"));
-                metrics.increment("ask.engine.java.max_steps_clarify");
-                LOG.info("Java 问数引擎达到最大步数 {}，转为澄清终态", maxSteps);
+                metrics.increment("ask.engine.java.max_steps");
+                boolean recovered = false;
+                if (System.nanoTime() < deadline) {
+                    try {
+                        recovered = forceFinalResponse(messages, !availableSkills.isEmpty(), state);
+                    } catch (AskLlmClient.LlmCallException ex) {
+                        LOG.warn("Java 问数引擎步数用尽后的收尾调用失败：status={}, message={}",
+                                ex.status(), ex.getMessage());
+                    }
+                }
+                if (!recovered) {
+                    // 模型在元数据检索/澄清判断上来回试探但未给终态时，不要把半成品暴露为服务故障；
+                    // 让用户确认口径比返回 unresolved 更接近真实问数场景。
+                    state.recordResponse(
+                            "clarification",
+                            "已检索当前可用口径和元数据，但还不足以给出确定答案。"
+                                    + "请补充或确认统计对象、时间范围、过滤条件和分组维度。",
+                            List.of("统计对象", "时间范围", "过滤条件", "分组维度"));
+                    metrics.increment("ask.engine.java.max_steps_clarify");
+                    LOG.info("Java 问数引擎达到最大步数 {}，转为澄清终态", maxSteps);
+                }
             }
         } catch (AskLlmClient.LlmCallException ex) {
             LOG.warn("Java 问数引擎模型调用失败：status={}, retryable={}, message={}",
@@ -196,6 +228,51 @@ public class AskAgent {
         Map<String, Object> answer = state.buildAnswer(prepared.originalQuestion(), prepared.conversationId());
         recordAnswerMetrics(state, answer);
         return answer;
+    }
+
+    /**
+     * 工具步数用尽时再给模型一次只能调用 respond 的机会，让它把已经检索到的内容整理成
+     * 有依据的回答，而不是把“步数用尽”直接暴露成通用澄清话术。
+     */
+    private boolean forceFinalResponse(List<Map<String, Object>> messages, boolean skillsEnabled,
+                                       AskFlowState state) {
+        Map<String, Object> respondTool = AskToolSchema.tools(skillsEnabled).stream()
+                .filter(tool -> "respond".equals(toolName(tool)))
+                .findFirst()
+                .orElse(null);
+        if (respondTool == null) {
+            return false;
+        }
+        List<Map<String, Object>> finalMessages = new ArrayList<>(messages);
+        finalMessages.add(message("user",
+                "本轮工具调用步数已用尽，不能再检索或查询。请只依据上面已经返回的知识片段和工具结果，"
+                        + "立即调用 respond 工具给出当前能给出的最佳中文回答：先写已确认的内容和依据，"
+                        + "再写仍未确认或无法取数的部分，以及用户下一步最少需要补充什么。"
+                        + "若已有页面或对象的基础说明，直接说明它是什么、看哪些字段/口径、在哪里查看，不要只回复“证据不足”。"
+                        + "不得编造未检索到的内容。"));
+        AskLlmClient.ChatResult result = llm.chat(finalMessages, List.of(respondTool), "required");
+        if (result == null || result.toolCalls() == null) {
+            return false;
+        }
+        for (AskLlmClient.ToolCall call : result.toolCalls()) {
+            if (!"respond".equals(call.name())) {
+                continue;
+            }
+            invokeTool(call, state);
+            if (state.isTerminal()) {
+                metrics.increment("ask.engine.java.max_steps_recovered");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String toolName(Map<String, Object> tool) {
+        if (tool == null || !(tool.get("function") instanceof Map<?, ?> function)) {
+            return "";
+        }
+        Object name = function.get("name");
+        return name == null ? "" : String.valueOf(name);
     }
 
     /**
@@ -302,6 +379,27 @@ public class AskAgent {
 
     private Map<String, Object> dispatch(String toolName, JsonNode args, AskFlowState state) {
         switch (toolName) {
+            case "search_knowledge": {
+                String query = requiredText(args, "query");
+                String scope = optionalText(args, "scope");
+                int limit = optionalInt(args, "limit", 6);
+                Map<String, Object> result = wiki.search(query, scope, limit);
+                state.recordKnowledgeSearch(result);
+                metrics.increment("ask.engine.java.knowledge.search");
+                return result;
+            }
+            case "read_knowledge": {
+                String id = requiredText(args, "id");
+                Map<String, Object> result;
+                try {
+                    result = wiki.read(id);
+                } catch (IllegalArgumentException ex) {
+                    throw new ToolFailure("KNOWLEDGE_ENTRY_NOT_FOUND", safeMessage(ex), false);
+                }
+                state.recordKnowledgeRead(result);
+                metrics.increment("ask.engine.java.knowledge.read");
+                return result;
+            }
             case "get_published_catalog": {
                 return state.catalog() == null ? Map.of("metrics", List.of()) : state.catalog();
             }
@@ -333,6 +431,28 @@ public class AskAgent {
                         question, metricId, state.semanticVersion());
                 requireScope(result, state, toolName);
                 state.recordCertified(result);
+                return result;
+            }
+            case "run_report_sql": {
+                if (state.skills().isEmpty()) {
+                    throw new ToolFailure("REPORT_KNOWLEDGE_REQUIRED",
+                            "请先加载包含运营报表表结构和查询 SQL 的 aps-plan-ask，再生成并执行报表查询", false);
+                }
+                String sql = requiredText(args, "sql");
+                Map<String, Object> result = explore.queryReport(sql, Map.of());
+                requireScope(result, state, toolName);
+                metrics.increment("ask.engine.java.report_query");
+                if (!state.recordReportQuery(result)) {
+                    throw new ToolFailure("QUERY_NOT_RECORDED", "报表查询结果未被采纳", false);
+                }
+                return result;
+            }
+            case "run_workbench_sql": {
+                String sql = requiredText(args, "sql");
+                Map<String, Object> result = explore.queryWorkbench(sql, Map.of());
+                requireScope(result, state, toolName);
+                metrics.increment("ask.engine.java.workbench_query");
+                state.recordWorkbenchQuery(result);
                 return result;
             }
             case "search_ask_tables": {
@@ -597,6 +717,21 @@ public class AskAgent {
         return "true".equalsIgnoreCase(value.asText("").trim());
     }
 
+    private static int optionalInt(JsonNode args, String field, int fallback) {
+        JsonNode value = args == null ? null : args.get(field);
+        if (value == null || value.isNull()) {
+            return fallback;
+        }
+        if (value.isNumber()) {
+            return value.asInt(fallback);
+        }
+        try {
+            return Integer.parseInt(value.asText("").trim());
+        } catch (NumberFormatException ex) {
+            return fallback;
+        }
+    }
+
     private static List<String> stringList(JsonNode args, String field) {
         JsonNode value = args == null ? null : args.get(field);
         if (value == null || value.isNull()) {
@@ -630,7 +765,11 @@ public class AskAgent {
             "怎么统计", "如何统计", "计算逻辑", "取数逻辑", "计算公式", "口径",
             "定义", "是什么", "什么是", "是什么意思", "区别", "含义", "怎么理解",
             "如何理解", "是不是", "是否", "能不能", "能否", "算不算", "怎么判断",
-            "如何判断", "请解释", "解释一下", "说明一下", "有何不同");
+            "如何判断", "请解释", "解释一下", "说明一下", "有何不同",
+            "SQL", "数据集", "字段", "表结构", "主键", "数据来源", "从哪来",
+            "哪里用到", "用来做什么", "是做什么", "有什么作用", "支持哪些",
+            "只接受", "取值", "取值范围", "有哪些列", "哪张表", "哪些表",
+            "怎么取数", "如何取数", "怎么关联", "如何关联", "数据粒度", "粒度");
 
     private static boolean isExplanationQuestion(String text) {
         if (text == null || text.isBlank()) {
@@ -647,20 +786,23 @@ public class AskAgent {
         prompt.append("\n\n## Skill 运行说明（本引擎）\n");
         prompt.append("下列 skill 提供领域口径、证据标准和操作流程。skill 是方法，不是实时数据或运行证据。\n");
         prompt.append("- 如果问题属于某个尚未加载的可用 skill 的范围，先调用 load_skill 读取完整指令，再按它选择后续工具。\n");
-        prompt.append("- 标注“本次已自动加载”的 skill 已全文注入下文，无需再调用 load_skill；需要其参考资料时调用 read_skill_reference。\n");
+        prompt.append("- 标注“本次已自动加载”的 skill 已全文注入下文，无需再调用 load_skill。"
+                + "aps-plan-ask 的领域知识与运营报表正文在统一 LLM Wiki 中，使用 search_knowledge / read_knowledge 检索；"
+                + "其他 skill 若仍配置独立 reference 文件，才使用 read_skill_reference。\n");
         prompt.append("- 本环境只提供本提示定义的工具，不存在文件系统、Shell、MCP 或未列出的 skill。"
                 + "skill 文本若提到其他工具或其他 skill，一律以本引擎实际工具为准。"
-                + "Report Studio 数据仍通过已发布指标工具、元数据检索或只读 SQL 预览处理；非数据类结论用 respond 登记终态。\n");
-        prompt.append("- skill 不能绕过本提示已有的已发布指标优先、租户与数据源、SQL 只读与确认和安全边界。\n");
+                + "Report Studio 数据通过已发布指标工具，或已收录运营报表知识的受控只读查询处理；"
+                + "非数据类结论用 respond 登记终态。\n");
+        prompt.append("- skill 不能绕过本提示已有的已发布指标优先、租户与数据源、SQL 只读、已收录表范围和安全边界。\n");
         prompt.append("- 如果当前问题只是解释口径、机制或方法，不要为了回答再执行数据查询；"
                 + "如果没有足够证据解释某个具体运行或数值，说明缺口。\n");
-        prompt.append("- 口径、机制、概念、日期或原因解释类问题：如果已加载 skill 或可用文档已给出答案，"
-                + "直接调用 respond(kind=\"general\") 回答；不要为了解释调用 get_published_catalog、"
-                + "search_ask_tables、describe_ask_table，也不要顺带查数。只有需要本期数值、核验某次运行"
-                + "或 skill 明确要求证据时才使用数据工具。\n");
-        prompt.append("- 先使用已加载的 SKILL.md。只有在正文不足以确认必要事实、版本、边界或特例时，"
-                + "才调用 read_skill_reference；一次优先读一份最相关的参考，读后已能回答就立即 respond，"
-                + "不要连续通读多个参考。\n");
+        prompt.append("- 口径、机制、概念、日期、字段、表结构、数据集或 SQL 实现类问题："
+                + "先用 search_knowledge 检索统一知识库，必要时用 read_knowledge 读取最相关片段，再调用 "
+                + "respond(kind=\"general\") 回答；不要为了解释调用数据工具或顺带查数。"
+                + "只有需要本期数值、核验某次运行或知识明确要求证据时才使用数据工具。\n");
+        prompt.append("- 先使用已加载的 SKILL.md 判断流程；领域事实以 search_knowledge / read_knowledge "
+                + "返回的 Wiki 章节为准。一次优先读最相关的少量片段，读后已能回答就停止，"
+                + "报表统计需要时再检索对应 SQL、指标或字段页面，不要无目的地通读全部知识。\n");
         prompt.append("\n### 可用 skill\n");
         for (AskSkill skill : availableSkills) {
             boolean active = activeSkills != null

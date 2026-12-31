@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MetricQueryCompilerTest {
@@ -21,6 +22,21 @@ class MetricQueryCompilerTest {
         assertTrue(checked.toLowerCase().contains("mrp_plan"));
         assertTrue(checked.contains("accuracy_rate"));
         assertTrue(!checked.contains("as dim"));
+        assertEquals("DUN-DAY", query.params().get("figure_code"));
+    }
+
+    @Test
+    void accuracyRejectsUnsupportedWeekFigure() {
+        AskIntent week = parser.parse("DUN-WEEK 各一级品类准确率");
+        assertEquals("mrp_accuracy", week.metricId());
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> compiler.compile(week, "w-20261207"));
+        assertTrue(error.getMessage().contains("DUN-DAY"));
+        assertTrue(error.getMessage().contains("DUN-TIME"));
+        assertTrue(error.getMessage().contains("不支持 DUN-WEEK"));
+
+        CompiledQuery time = compiler.compile(parser.parse("DUN-TIME 各一级品类准确率"), "w-20261207");
+        assertEquals("DUN-TIME", time.params().get("figure_code"));
     }
 
     @Test

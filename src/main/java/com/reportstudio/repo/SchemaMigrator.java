@@ -211,8 +211,6 @@ public class SchemaMigrator {
                                 + "单工单缺料量 = (1 - 该比例) * product_quantity，总缺料量 = sum(单工单缺料量)。"
                                 + "数量加权齐套率 = sum(该比例 * product_quantity) / sum(product_quantity)。"
                                 + "任务令时欠齐套率 = 缺料量 / 工单量 = 1 - 数量加权齐套率。"},
-                {"doc-ask-sql", "探索 SQL 确认", "探索查询,SQL确认",
-                        "语义层未覆盖的问题会先生成只读 SQL。页面展示 SQL 后，需要确认才会真正查询。已发布指标仍按认证口径直接查询。"},
                 {"doc-unfinished-open", "未完工工单份数", "未完工工单分析看板,未完工工单份数,工单数,统计口径,怎么计算",
                         "未完工工单份数 = themetis_erp.erp_production_order 中 order_status <> 'COMPLETED' 的工单记录数，即 count(*)。"
                                 + "筛选时先按 planned_end_date 所在日期范围过滤，再可按 supply_unit_code（工厂）、"

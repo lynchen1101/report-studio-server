@@ -41,6 +41,10 @@ public class AskLlmClient {
     }
 
     public ChatResult chat(List<Map<String, Object>> messages, List<Map<String, Object>> tools) {
+        return chat(messages, tools, "auto");
+    }
+
+    public ChatResult chat(List<Map<String, Object>> messages, List<Map<String, Object>> tools, String toolChoice) {
         LlmSettings config = settings.current();
         if (config == null || !config.enabled()) {
             throw new LlmCallException("LLM 未配置", 0, false);
@@ -51,7 +55,7 @@ public class AskLlmClient {
         body.put("messages", messages);
         if (tools != null && !tools.isEmpty()) {
             body.put("tools", tools);
-            body.put("tool_choice", "auto");
+            body.put("tool_choice", toolChoice == null || toolChoice.isBlank() ? "auto" : toolChoice);
         }
 
         HttpResponse<String> response = null;

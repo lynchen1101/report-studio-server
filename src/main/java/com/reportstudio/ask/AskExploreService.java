@@ -26,11 +26,41 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 @Service
 public class AskExploreService {
+    /**
+     * Report Studio 已确认的 13 张运营报表物理表。报告查询只允许访问这些表，
+     * 不允许回退到全库探索或文档中明确排除的临时表/外部依赖表。
+     */
+    private static final Set<String> REPORT_QUERY_TABLES = Set.of(
+            "themetis_data.project_planning_summary_data",
+            "themetis_data.project_planning_data",
+            "themetis_data.mrp_business_jit_ok_rate",
+            "themetis_data.mrp_business_pr_release_rate",
+            "themetis_data.mrp_demand_plan_qty_adj_detail",
+            "themetis_data.jit_dun_demand_plan_qty_adj_detail",
+            "themetis_data.mrp_business_kpi_wave_rate",
+            "themetis_data.mrp_business_delivery_complete_rate",
+            "themetis_data.mrp_suggest_pr_detail_t",
+            "themetis_data.scp_jit_planning_details_current_out",
+            "themetis_data.mrp_material_receive_detail_t",
+            "themetis_erp.erp_production_order",
+            "themetis_erp.erp_production_order_component"
+    );
+
+    /**
+     * APS 工作台/引擎输出所在的业务 schema。工作台直查可以访问这些 schema 下的表，
+     * 不受 13 张运营报表表白名单限制，但仍必须通过只读、屏蔽表、租户和敏感列校验。
+     */
+    private static final Set<String> WORKBENCH_QUERY_SCHEMAS = Set.of(
+            "themetis_data", "themetis_md", "themetis_erp", "themetis_scp"
+    );
+    private static final Pattern RUN_BATCH_TOKEN = Pattern.compile("(?i)\\brun_batch_id\\b");
+
     private final SemanticAdminService semantic;
     private final SchemaCatalogService schemas;
     private final QueryService queryService;
@@ -44,6 +74,7 @@ public class AskExploreService {
     private volatile String searchCacheKey = "";
     private volatile long searchCacheAt;
     private volatile Map<String, Object> searchCache;
+    private final Map<String, Boolean> workbenchTenantCache = new ConcurrentHashMap<>();
 
     public AskExploreService(@Lazy SemanticAdminService semantic,
                              SchemaCatalogService schemas,
@@ -235,6 +266,133 @@ public class AskExploreService {
     public Map<String, Object> query(String sql, Map<String, String> params) {
         PublishedMeta meta = published();
         String checked = validateExplorationSql(sql, meta);
+        return executeChecked(checked, params, meta);
+    }
+
+    /**
+     * 按已收录运营报表知识生成并执行只读 SQL。与旧探索查询不同：不返回待确认预览，
+     * 只允许访问已确认的 13 张表，并保留只读、租户和敏感列过滤等校验。
+     */
+    public Map<String, Object> queryReport(String sql, Map<String, String> params) {
+        PublishedMeta meta = published();
+        String checked = validateReportSql(sql, meta);
+        Map<String, Object> out = executeChecked(checked, params, meta);
+        out.put("kind", AnswerKind.REPORT_QUERY.value());
+        out.put("matched", true);
+        out.put("certified", false);
+        out.put("conclusion", "已按已收录的运营报表知识执行只读查询，返回 " + out.get("rowCount") + " 行。");
+        out.put("caveats", List.of(
+                "这是报表知识驱动的统计查询，不等同于已发布语义指标认证查询。",
+                "已在服务端校验：只读、仅限已收录的 13 张运营报表表、当前租户过滤。"
+        ));
+        return out;
+    }
+
+    /**
+     * 直接查询 APS 工作台/引擎输出数据（如 themetis_data.pe_material_pegging）。
+     * 与运营报表查询不同：不受 13 张报表表白名单限制，但只能访问工作台业务 schema，
+     * 且必须保留只读、屏蔽表、当前租户、敏感列和行数限制。
+     */
+    public Map<String, Object> queryWorkbench(String sql, Map<String, String> params) {
+        PublishedMeta meta = published();
+        String checked = validateWorkbenchSql(sql, meta);
+        Map<String, Object> out = executeChecked(checked, params, meta);
+        out.put("kind", AnswerKind.WORKBENCH_QUERY.value());
+        out.put("matched", true);
+        out.put("certified", false);
+        out.put("formula", "APS 工作台数据直查（只读）");
+        out.put("conclusion", "已查询 APS 工作台数据，返回 " + out.get("rowCount") + " 行。");
+        out.put("caveats", List.of(
+                "这是 APS 工作台/引擎输出数据的直接只读查询，不等同于已发布语义指标认证查询。",
+                "已在服务端校验：单条只读 SELECT、仅限 APS 工作台业务 schema、屏蔽表过滤、租户过滤、敏感列过滤；最多返回 200 行。"
+        ));
+        return out;
+    }
+
+    private String validateWorkbenchSql(String sql, PublishedMeta meta) {
+        String checked = validateExplorationSql(sql, meta);
+        Statement statement;
+        List<String> tables;
+        try {
+            statement = CCJSqlParserUtil.parse(checked);
+            tables = new TablesNamesFinder().getTableList(statement);
+        } catch (Exception ex) {
+            throw new IllegalArgumentException("SQL 无法解析：" + ex.getMessage());
+        }
+        if (tables.isEmpty()) {
+            throw new IllegalArgumentException("工作台查询必须引用 APS 工作台业务表");
+        }
+        Set<String> requiredTenantColumns = new LinkedHashSet<>();
+        for (String raw : tables) {
+            String normalized = raw == null ? "" : raw.replace("\"", "").replace("`", "").trim().toLowerCase(Locale.ROOT);
+            int dot = normalized.lastIndexOf('.');
+            if (dot <= 0 || dot == normalized.length() - 1) {
+                throw new IllegalArgumentException("工作台查询必须写全 schema.table：" + raw);
+            }
+            String schema = normalized.substring(0, dot);
+            String table = normalized.substring(dot + 1);
+            if (!WORKBENCH_QUERY_SCHEMAS.contains(schema)) {
+                throw new IllegalArgumentException(
+                        "工作台查询只能访问 APS 工作台业务表（themetis_data、themetis_md、themetis_erp、themetis_scp）：" + raw);
+            }
+            if ("themetis_data".equals(schema) && "pe_material_pegging".equals(table)
+                    && !RUN_BATCH_TOKEN.matcher(statement.toString()).find()) {
+                throw new IllegalArgumentException(
+                        "查询 themetis_data.pe_material_pegging 必须先用 themetis_data.pe_run_batch 确定运行批次，并在 SQL 中按 run_batch_id 过滤");
+            }
+            String configured = meta.tenantColumn(schema, table);
+            if (configured != null && !configured.isBlank()) {
+                requiredTenantColumns.add(configured.toLowerCase(Locale.ROOT));
+            } else if (workbenchHasTenantColumn(meta.datasourceId, schema, table)) {
+                requiredTenantColumns.add("tenant_id");
+            }
+        }
+        enforceTenantPredicates(statement, requiredTenantColumns, meta);
+        return checked;
+    }
+
+    private boolean workbenchHasTenantColumn(long datasourceId, String schema, String table) {
+        String key = datasourceId + "|" + schema + "." + table;
+        return workbenchTenantCache.computeIfAbsent(key, ignored -> {
+            Map<String, Object> detail;
+            try {
+                detail = schemas.table(datasourceId, schema, table);
+            } catch (RuntimeException ex) {
+                throw new IllegalArgumentException("无法读取表结构，不能执行工作台查询：" + schema + "." + table);
+            }
+            Object columnsRaw = detail == null ? null : detail.get("columns");
+            if (!(columnsRaw instanceof List<?> columns)) {
+                throw new IllegalArgumentException("无法读取表结构，不能执行工作台查询：" + schema + "." + table);
+            }
+            for (Object column : columns) {
+                if (column instanceof Map<?, ?> map
+                        && "tenant_id".equalsIgnoreCase(String.valueOf(map.get("name")))) {
+                    return true;
+                }
+            }
+            return false;
+        });
+    }
+
+    private void enforceTenantPredicates(Statement statement, Set<String> requiredTenantColumns, PublishedMeta meta) {
+        if (requiredTenantColumns.isEmpty()) {
+            return;
+        }
+        String tenantId = meta.tenantId == null ? "" : meta.tenantId.trim();
+        if (tenantId.isBlank()) {
+            throw new IllegalArgumentException("工作台查询缺少租户上下文");
+        }
+        String rendered = maskNonTenantStrings(statement.toString(), tenantId);
+        for (String column : requiredTenantColumns) {
+            if (!tenantEqualsPattern(column, tenantId).matcher(rendered).find()
+                    && !tenantEqualsReversedPattern(column, tenantId).matcher(rendered).find()) {
+                throw new IllegalArgumentException("工作台 SQL 涉及带 " + column + " 的表，必须包含 "
+                        + column + " = 当前租户 的过滤条件");
+            }
+        }
+    }
+
+    private Map<String, Object> executeChecked(String checked, Map<String, String> params, PublishedMeta meta) {
         Datasource source = datasources.findById(meta.datasourceId)
                 .orElseThrow(() -> new IllegalArgumentException("数据源不存在"));
         QueryResult result = queryService.query(
@@ -268,6 +426,30 @@ public class AskExploreService {
         out.put("certified", false);
         out.put("kind", AnswerKind.EXPLORATORY.value());
         return out;
+    }
+
+    private String validateReportSql(String sql, PublishedMeta meta) {
+        String checked = validateExplorationSql(sql, meta);
+        List<String> tables;
+        try {
+            Statement statement = CCJSqlParserUtil.parse(checked);
+            tables = new TablesNamesFinder().getTableList(statement);
+        } catch (Exception ex) {
+            throw new IllegalArgumentException("SQL 无法解析：" + ex.getMessage());
+        }
+        if (tables.isEmpty()) {
+            throw new IllegalArgumentException("报表查询必须引用已收录的运营报表表");
+        }
+        for (String raw : tables) {
+            String normalized = raw == null ? "" : raw.replace("\"", "").replace("`", "").trim().toLowerCase(Locale.ROOT);
+            int dot = normalized.lastIndexOf('.');
+            if (dot <= 0 || dot == normalized.length() - 1
+                    || !REPORT_QUERY_TABLES.contains(normalized)) {
+                throw new IllegalArgumentException("报表查询只能访问已收录的 13 张运营报表表，且必须写全 schema.table："
+                        + raw);
+            }
+        }
+        return checked;
     }
 
     public Map<String, Object> preview(String sql) {
