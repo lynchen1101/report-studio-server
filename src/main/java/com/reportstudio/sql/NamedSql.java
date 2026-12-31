@@ -1,6 +1,7 @@
 package com.reportstudio.sql;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 
 public final class NamedSql {
@@ -74,6 +75,13 @@ public final class NamedSql {
             out.append(ch);
         }
         return new Prepared(out.toString(), List.copyOf(names));
+    }
+
+    public static List<String> uniqueNames(String sql) {
+        if (sql == null || sql.isBlank()) {
+            return List.of();
+        }
+        return List.copyOf(new LinkedHashSet<>(prepare(sql).names()));
     }
 
     private static boolean isNameStart(char ch) {

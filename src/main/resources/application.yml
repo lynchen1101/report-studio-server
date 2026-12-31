@@ -2,16 +2,8 @@ server:
   port: 8086
 
 spring:
-  datasource:
-    url: jdbc:postgresql://${PG_HOST:172.16.0.4}:${PG_PORT:5432}/${PG_DATABASE:themetis_app}?currentSchema=${PG_SCHEMA:themetis_report}
-    username: ${PG_USER:engine_app}
-    password: ${PG_PASSWORD:lianyu_123}
-    driver-class-name: org.postgresql.Driver
-  sql:
-    init:
-      mode: always
-      encoding: UTF-8
-      schema-locations: classpath:schema.sql
+  profiles:
+    active: local
 
 report-studio:
   crypto-key: ${REPORT_STUDIO_CRYPTO_KEY:report-studio-dev-key}
@@ -19,6 +11,25 @@ report-studio:
   admin-user: ${REPORT_STUDIO_ADMIN_USER:}
   admin-password: ${REPORT_STUDIO_ADMIN_PASSWORD:}
   auth-required: ${REPORT_STUDIO_AUTH_REQUIRED:false}
+  ask:
+    llm-base-url: ${ASK_DATA_LLM_BASE_URL:}
+    llm-api-key: ${ASK_DATA_LLM_API_KEY:}
+    llm-model: ${ASK_DATA_LLM_MODEL:deepseek-chat}
+    agent-url: ${ASK_DATA_AGENT_URL:}
+    engine: ${ASK_DATA_ENGINE:java}
+    java-canary-percent: ${ASK_DATA_JAVA_CANARY_PERCENT:0}
+    skills-dir: ${ASK_DATA_SKILLS_DIR:}
+    skill-names: ${ASK_DATA_SKILL_NAMES:aps-plan-ask}
+    wiki-roots: ${ASK_DATA_WIKI_ROOTS:}
+    agent-max-steps: ${ASK_DATA_AGENT_MAX_STEPS:8}
+    agent-total-timeout-ms: ${ASK_DATA_AGENT_TOTAL_TIMEOUT_MS:120000}
+    stream-timeout-ms: ${REPORT_STUDIO_ASK_STREAM_TIMEOUT_MS:300000}
+    stream-core-size: ${REPORT_STUDIO_ASK_STREAM_CORE_SIZE:2}
+    stream-max-size: ${REPORT_STUDIO_ASK_STREAM_MAX_SIZE:8}
+    stream-queue-capacity: ${REPORT_STUDIO_ASK_STREAM_QUEUE_CAPACITY:32}
+  outbound:
+    allowed-hosts: ${REPORT_STUDIO_OUTBOUND_ALLOWED_HOSTS:}
+    allow-private-hosts: ${REPORT_STUDIO_OUTBOUND_ALLOW_PRIVATE_HOSTS:false}
 
 sa-token:
   token-name: report-studio-token
@@ -36,3 +47,7 @@ sa-token:
     path: /
     http-only: true
     same-site: Lax
+
+logging:
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%X{requestId:-}] %logger{36} - %msg%n"

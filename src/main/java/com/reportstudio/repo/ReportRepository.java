@@ -105,6 +105,11 @@ public class ReportRepository {
                 });
     }
 
+    public void updateTemplate(long id, ReportTemplate template) {
+        jdbc.update("update rs_report set template_json = ?, updated_at = current_timestamp where id = ? and deleted_at is null",
+                writeTemplate(template), id);
+    }
+
     public void delete(long id) {
         jdbc.update("update rs_report set deleted_at = current_timestamp where id = ? and deleted_at is null", id);
     }

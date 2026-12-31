@@ -16,6 +16,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.time.LocalDate;
@@ -25,6 +26,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 
@@ -67,6 +69,11 @@ public class QueryService {
 
     public QueryResult query(String jdbcUrl, String username, String password, String driverClass, String sql,
                              Map<String, String> params) {
+        return query(jdbcUrl, username, password, driverClass, sql, params, maxRows);
+    }
+
+    public QueryResult query(String jdbcUrl, String username, String password, String driverClass, String sql,
+                             Map<String, String> params, int rowLimit) {
         String checked = SqlGuard.validate(sql);
         NamedSql.Prepared prepared = NamedSql.prepare(checked);
         String url = JdbcDrivers.requireUrl(jdbcUrl);
@@ -77,7 +84,7 @@ public class QueryService {
             throw new IllegalArgumentException("找不到驱动：" + driver);
         }
         try (Connection connection = open(url, username, password)) {
-            return execute(connection, prepared, params, false);
+            return execute(connection, prepared, params, false, rowLimit);
         } catch (SQLException ex) {
             throw new IllegalArgumentException("查询失败：" + ex.getMessage());
         }
@@ -87,35 +94,71 @@ public class QueryService {
         String checked = SqlGuard.validate(sql);
         NamedSql.Prepared prepared = NamedSql.prepare(checked);
         try (Connection connection = dataSource.getConnection()) {
-            return execute(connection, prepared, params, true);
+            return execute(connection, prepared, params, true, maxRows);
         } catch (SQLException ex) {
             throw new IllegalArgumentException("查询失败：" + ex.getMessage());
         }
     }
 
     private QueryResult execute(Connection connection, NamedSql.Prepared prepared,
-                                Map<String, String> params, boolean parseJson) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(prepared.sql())) {
-            statement.setMaxRows(maxRows + 1);
-            statement.setQueryTimeout(30);
-            bind(statement, prepared.names(), params);
-            try (ResultSet rs = statement.executeQuery()) {
-                ResultSetMetaData meta = rs.getMetaData();
-                List<String> columns = columnNames(meta);
-                List<Map<String, Object>> rows = new ArrayList<>();
-                boolean truncated = false;
-                while (rs.next()) {
-                    if (rows.size() >= maxRows) {
-                        truncated = true;
-                        break;
+                                Map<String, String> params, boolean parseJson, int rowLimit) throws SQLException {
+        int limit = rowLimit <= 0 ? maxRows : rowLimit;
+        boolean originalAutoCommit = connection.getAutoCommit();
+        boolean originalReadOnly = connection.isReadOnly();
+        try {
+            connection.setReadOnly(true);
+            connection.setAutoCommit(false);
+            beginReadOnly(connection);
+            try (PreparedStatement statement = connection.prepareStatement(prepared.sql())) {
+                statement.setMaxRows(limit + 1);
+                statement.setQueryTimeout(30);
+                bind(statement, prepared.names(), params);
+                try (ResultSet rs = statement.executeQuery()) {
+                    ResultSetMetaData meta = rs.getMetaData();
+                    List<String> columns = columnNames(meta);
+                    List<Map<String, Object>> rows = new ArrayList<>();
+                    boolean truncated = false;
+                    while (rs.next()) {
+                        if (rows.size() >= limit) {
+                            truncated = true;
+                            break;
+                        }
+                        Map<String, Object> row = new LinkedHashMap<>();
+                        for (int i = 1; i <= columns.size(); i++) {
+                            row.put(columns.get(i - 1), readValue(rs, i, parseJson));
+                        }
+                        rows.add(row);
                     }
-                    Map<String, Object> row = new LinkedHashMap<>();
-                    for (int i = 1; i <= columns.size(); i++) {
-                        row.put(columns.get(i - 1), readValue(rs, i, parseJson));
-                    }
-                    rows.add(row);
+                    return new QueryResult(columns, rows, truncated);
                 }
-                return new QueryResult(columns, rows, truncated);
+            }
+        } finally {
+            try {
+                connection.rollback();
+            } catch (SQLException ignored) {
+                // Best-effort cleanup; connection is closed by the caller or returned to the pool.
+            }
+            try {
+                connection.setReadOnly(originalReadOnly);
+            } catch (SQLException ignored) {
+                // Some drivers do not support restoring the read-only hint.
+            }
+            try {
+                connection.setAutoCommit(originalAutoCommit);
+            } catch (SQLException ignored) {
+                // Best-effort cleanup for pooled connections.
+            }
+        }
+    }
+
+    static void beginReadOnly(Connection connection) throws SQLException {
+        String product = connection.getMetaData().getDatabaseProductName();
+        String name = product == null ? "" : product.toLowerCase(Locale.ROOT);
+        try (Statement statement = connection.createStatement()) {
+            if (name.contains("postgresql") || name.contains("oracle")) {
+                statement.execute("SET TRANSACTION READ ONLY");
+            } else if (name.contains("mysql") || name.contains("mariadb")) {
+                statement.execute("START TRANSACTION READ ONLY");
             }
         }
     }

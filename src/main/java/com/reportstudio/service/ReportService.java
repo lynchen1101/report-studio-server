@@ -22,6 +22,7 @@ import com.reportstudio.template.CellFormula;
 import com.reportstudio.template.TemplateExpander;
 import com.reportstudio.template.TemplateValidator;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -42,19 +43,22 @@ public class ReportService {
     private final TemplateExpander expander;
     private final ExcelExporter exporter;
     private final PdfExporter pdfExporter;
+    private final ReportParamSync paramSync;
 
     public ReportService(ReportRepository reports,
                          DatasetRepository datasets,
                          DatasetRunner datasetRunner,
                          TemplateExpander expander,
                          ExcelExporter exporter,
-                         PdfExporter pdfExporter) {
+                         PdfExporter pdfExporter,
+                         ReportParamSync paramSync) {
         this.reports = reports;
         this.datasets = datasets;
         this.datasetRunner = datasetRunner;
         this.expander = expander;
         this.exporter = exporter;
         this.pdfExporter = pdfExporter;
+        this.paramSync = paramSync;
     }
 
     public List<ReportSummary> list() {
@@ -96,7 +100,9 @@ public class ReportService {
         if (detail.deletedAt() != null) {
             throw new NoSuchElementException("报表不存在");
         }
-        return detail;
+        ReportTemplate template = paramSync.mergeInto(detail.template(), id);
+        return new ReportDetail(detail.id(), detail.name(), detail.description(), template, detail.updatedAt(),
+                detail.categoryId(), detail.deletedAt(), detail.kind(), detail.entryPath());
     }
 
     public List<ReportSummary> listDeleted() {
@@ -110,10 +116,12 @@ public class ReportService {
         reports.restore(id);
     }
 
+    @Transactional
     public void purge(long id) {
         if (reports.findById(id).isEmpty()) {
             throw new NoSuchElementException("报表不存在");
         }
+        deleteReportDatasets(id);
         reports.purge(id);
     }
 
@@ -192,9 +200,20 @@ public class ReportService {
         return get(id);
     }
 
+    @Transactional
     public void delete(long id) {
         get(id);
+        deleteReportDatasets(id);
         reports.delete(id);
+    }
+
+    private void deleteReportDatasets(long reportId) {
+        for (Dataset dataset : datasets.listForReport(reportId)) {
+            datasets.unlink(reportId, dataset.id());
+            if (datasets.linkCount(dataset.id()) == 0) {
+                datasets.delete(dataset.id());
+            }
+        }
     }
 
     public PreviewResult preview(long id, Map<String, String> params) {

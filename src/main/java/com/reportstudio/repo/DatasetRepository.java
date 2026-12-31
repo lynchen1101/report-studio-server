@@ -1,6 +1,7 @@
 package com.reportstudio.repo;
 
 import com.reportstudio.model.Dataset;
+import com.reportstudio.sql.NamedSql;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.stereotype.Repository;
@@ -67,6 +68,11 @@ public class DatasetRepository {
         return count == null ? 0 : count;
     }
 
+    public List<Long> reportIds(long datasetId) {
+        return jdbc.query("select report_id from rs_report_dataset where dataset_id = ? order by report_id",
+                (rs, rowNum) -> rs.getLong("report_id"), datasetId);
+    }
+
     public boolean reportExists(long reportId) {
         Integer count = jdbc.queryForObject("select count(*) from rs_report where id = ?", Integer.class, reportId);
         return count != null && count > 0;
@@ -124,7 +130,10 @@ public class DatasetRepository {
             sourceId = 0;
         }
         String kind = rs.getString("kind");
+        String sql = rs.getString("sql_text");
+        String datasetKind = kind == null || kind.isBlank() ? "sql" : kind;
+        List<String> params = "sql".equals(datasetKind) ? NamedSql.uniqueNames(sql) : List.of();
         return new Dataset(rs.getLong("id"), rs.getString("name"), sourceId, rs.getString("datasource_name"),
-                rs.getString("sql_text"), kind == null || kind.isBlank() ? "sql" : kind);
+                sql, datasetKind, params);
     }
 }
